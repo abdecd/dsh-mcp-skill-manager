@@ -1,4 +1,6 @@
 import { test } from 'node:test'
+import childProcess from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
 import assert from 'node:assert'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
@@ -109,7 +111,19 @@ test('does not duplicate project skills when project and global parents match', 
   }
 })
 
-test('rpc handler supports open-folder endpoint', async () => {
+// Keep exercising the RPC and path resolution without launching desktop apps.
+function mockFolderLauncher(t) {
+  const spawn = t.mock.method(childProcess, 'spawn', () => ({ unref() {} }))
+  syncBuiltinESMExports()
+  t.after(() => {
+    spawn.mock.restore()
+    syncBuiltinESMExports()
+  })
+  return spawn
+}
+
+test('rpc handler supports open-folder endpoint', async (t) => {
+  const spawn = mockFolderLauncher(t)
   let rpcHandler = null
   const mockCtx = {
     get(name) {
@@ -134,11 +148,16 @@ test('rpc handler supports open-folder endpoint', async () => {
   // Calling open-folder without path returns bad-request
   const badRes = await rpcHandler('open-folder', {})
   assert.strictEqual(badRes.ok, false)
+  assert.strictEqual(spawn.mock.callCount(), 0)
 
-  // Calling open-folder with tmp path succeeds
-  const goodRes = await rpcHandler('open-folder', { path: '/tmp' })
+  const tmpDir = path.resolve(os.tmpdir())
+  const goodRes = await rpcHandler('open-folder', { path: tmpDir })
   assert.strictEqual(goodRes.ok, true)
   assert.strictEqual(goodRes.value.opened, true)
+  assert.strictEqual(spawn.mock.callCount(), 1)
+  const [program, args] = spawn.mock.calls[0].arguments
+  assert.strictEqual(program, { darwin: 'open', win32: 'explorer.exe' }[process.platform] ?? 'xdg-open')
+  assert.deepStrictEqual(args, [tmpDir])
 })
 
 test('sortByEnabled sorts enabled items first while stably preserving relative order', () => {
@@ -850,128 +869,6 @@ test('project-level MCP: scan and parse from .dsh/mcp.json with sorted status', 
   }
 })
 
-test('project-level MCP: toggle state writes disabled property and dynamic Cordis mount/unmount', async () => {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'test-project-mcp-toggle-'))
-  const dshHome = path.join(tmpRoot, 'global-dsh')
-  const projectRoot = path.join(tmpRoot, 'my-project')
-  const projectDsh = path.join(projectRoot, '.dsh')
-  const mcpJsonPath = path.join(projectDsh, 'mcp.json')
-  const previousDshHome = process.env.DSH_HOME
-
-  try {
-    process.env.DSH_HOME = dshHome
-    fs.mkdirSync(projectDsh, { recursive: true })
-    fs.mkdirSync(dshHome, { recursive: true })
-    fs.writeFileSync(path.join(dshHome, 'cordis.patch.yml'), '- insert: []\n', 'utf8')
-
-    fs.writeFileSync(
-      mcpJsonPath,
-      JSON.stringify(
-        {
-          mcpServers: {
-            'hot-tool': {
-              command: 'node',
-              args: ['./hot.js'],
-            },
-          },
-        },
-        null,
-        2
-      ),
-      'utf8'
-    )
-
-    const mountedConfigs = []
-    const disposedForks = []
-    let rpcHandler = null
-
-    const fakePlugin = { name: '@deepseek-ai/dsh-mcp-client' }
-    const mockCtx = {
-      root: {
-        registry: {
-          get(name) {
-            if (name === '@deepseek-ai/dsh-mcp-client') return fakePlugin
-            return undefined
-          },
-        },
-      },
-      plugin(pluginTarget, config) {
-        mountedConfigs.push(config)
-        const fork = {
-          config,
-          dispose() {
-            disposedForks.push(config)
-          },
-        }
-        return fork
-      },
-      get(name) {
-        if (name === 'connection') {
-          return {
-            rpc: {
-              handle(channel, handler) {
-                if (channel === '/mcp-skill-manager') rpcHandler = handler
-              },
-            },
-          }
-        }
-        if (name === 'workspaceRegistry') {
-          return { list: () => [{ path: projectRoot }] }
-        }
-        return undefined
-      },
-    }
-
-    plugin.apply(mockCtx)
-
-    // Initial list triggers mount of enabled hot-tool
-    const listRes = await rpcHandler('list', {})
-    assert.strictEqual(listRes.ok, true)
-    assert.strictEqual(mountedConfigs.length, 1)
-    assert.ok(mountedConfigs[0].serverName.startsWith('hot-tool-'))
-    assert.strictEqual(disposedForks.length, 0)
-
-    // 1. Toggle to disabled: true
-    const toggleOffRes = await rpcHandler('toggle-mcp', {
-      id: 'project:hot-tool',
-      serverName: 'hot-tool',
-      enabled: false,
-      scope: 'project',
-      configPath: mcpJsonPath,
-    })
-    assert.strictEqual(toggleOffRes.ok, true)
-
-    // Verify .dsh/mcp.json has disabled: true
-    const jsonAfterOff = JSON.parse(fs.readFileSync(mcpJsonPath, 'utf8'))
-    assert.strictEqual(jsonAfterOff.mcpServers['hot-tool'].disabled, true)
-
-    // Verify Cordis unmount was called
-    assert.strictEqual(disposedForks.length, 1)
-    assert.ok(disposedForks[0].serverName.startsWith('hot-tool-'))
-
-    // 2. Toggle back to enabled: true
-    const toggleOnRes = await rpcHandler('toggle-mcp', {
-      id: 'project:hot-tool',
-      serverName: 'hot-tool',
-      enabled: true,
-      scope: 'project',
-      configPath: mcpJsonPath,
-    })
-    assert.strictEqual(toggleOnRes.ok, true)
-
-    // Verify .dsh/mcp.json no longer has disabled
-    const jsonAfterOn = JSON.parse(fs.readFileSync(mcpJsonPath, 'utf8'))
-    assert.strictEqual(jsonAfterOn.mcpServers['hot-tool'].disabled, undefined)
-
-    // Verify Cordis mount was called again
-    assert.strictEqual(mountedConfigs.length, 2)
-  } finally {
-    if (previousDshHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousDshHome
-    fs.rmSync(tmpRoot, { recursive: true, force: true })
-  }
-})
-
 test('project-level MCP: security - rejects external malicious configPath', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'test-project-mcp-sec-'))
   const projectRoot = path.join(tmpRoot, 'safe-project')
@@ -1023,7 +920,8 @@ test('project-level MCP: security - rejects external malicious configPath', asyn
   }
 })
 
-test('project-level MCP: supports root mcp.json fallback and open-folder target', async () => {
+test('project-level MCP: supports root mcp.json fallback and open-folder target', async (t) => {
+  const spawn = mockFolderLauncher(t)
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'test-project-mcp-root-'))
   const projectRoot = path.join(tmpRoot, 'my-root-project')
   const rootMcpJsonPath = path.join(projectRoot, 'mcp.json')
@@ -1079,6 +977,8 @@ test('project-level MCP: supports root mcp.json fallback and open-folder target'
     const openRes = await rpcHandler('open-folder', { path: res.value.projectMcps[0].configPath })
     assert.strictEqual(openRes.ok, true)
     assert.strictEqual(openRes.value.opened, true)
+    assert.strictEqual(spawn.mock.callCount(), 1)
+    assert.deepStrictEqual(spawn.mock.calls[0].arguments[1], [projectRoot])
   } finally {
     if (previousDshHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousDshHome
@@ -1199,232 +1099,108 @@ test('agents convention: scans project-level .agents/mcp.json and global-level ~
   }
 })
 
-test('runtime: resolveMcpClientPlugin safely resolves real or mocked mcp client without uninjected error', async () => {
-  const dummyCtx = { root: {} }
-  const pluginMod = await plugin.resolveMcpClientPlugin(dummyCtx)
-  assert.ok(pluginMod, 'Should resolve mcp client module')
-  assert.ok(typeof pluginMod.apply === 'function' || typeof pluginMod === 'function')
-})
-
-test('multi-project concurrency: projects run their MCPs independently without killing each other', async () => {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'test-proj-switch-'))
-  const projA = path.join(tmpRoot, 'project-a')
-  const projB = path.join(tmpRoot, 'project-b')
-  const projEmpty = path.join(tmpRoot, 'project-empty')
-  const dshHome = path.join(tmpRoot, 'global-dsh')
-
-  const previousDshHome = process.env.DSH_HOME
-
-  try {
-    process.env.DSH_HOME = dshHome
-    fs.mkdirSync(path.join(projA, '.agents'), { recursive: true })
-    fs.mkdirSync(path.join(projB, '.agents'), { recursive: true })
-    fs.mkdirSync(projEmpty, { recursive: true })
-    fs.mkdirSync(dshHome, { recursive: true })
-    fs.writeFileSync(path.join(dshHome, 'cordis.patch.yml'), '- insert: []\n', 'utf8')
-
-    // Project A has tool-a enabled
-    fs.writeFileSync(
-      path.join(projA, '.agents', 'mcp.json'),
-      JSON.stringify({ mcpServers: { 'tool-a': { command: 'node', args: ['./a.js'] } } }),
-      'utf8'
-    )
-
-    // Project B has tool-b enabled
-    fs.writeFileSync(
-      path.join(projB, '.agents', 'mcp.json'),
-      JSON.stringify({ mcpServers: { 'tool-b': { command: 'node', args: ['./b.js'] } } }),
-      'utf8'
-    )
-
-    const mounted = []
-    const disposed = []
-
-    const fakePlugin = { name: '@deepseek-ai/dsh-mcp-client' }
-
-    let rpcHandler = null
-    const mockCtx = {
-      root: {
-        registry: {
-          get(name) {
-            if (name === '@deepseek-ai/dsh-mcp-client') return fakePlugin
-            return undefined
-          },
+function makeScopedHost() {
+  const handlers = new Map()
+  const states = new Map()
+  const disposed = []
+  let disposeManager
+  let rpc
+  const fakePlugin = { name: '@deepseek-ai/dsh-mcp-client', apply() {} }
+  const host = {
+    registry: { get: () => fakePlugin },
+    get(name) {
+      if (name === 'connection') return { rpc: { handle: (_channel, handler) => { rpc = handler } } }
+      if (name === 'agents') return { list: () => [...states.keys()] }
+      if (name === 'workspaceRegistry') return { list: () => [...states.keys()].map(agent => ({
+        path: agent.session.header.cwd, sessionIds: [agent.session.id],
+      })) }
+    },
+    on(event, handler) { handlers.set(event, handler) },
+    effect(register) { disposeManager = register() },
+    plugin() { assert.fail('project MCP must never mount in the Host scope') },
+  }
+  const newAgent = (id, cwd) => {
+    const connections = new Map()
+    const agent = {
+      session: { id, header: { cwd } },
+      ctx: {
+        plugin(target, config) {
+          assert.strictEqual(target, fakePlugin)
+          assert.strictEqual(config.cwd, fs.realpathSync(cwd))
+          assert.ok(!Object.hasOwn(config, 'env'), 'must not pass the host environment explicitly')
+          assert.ok(!connections.has(config.serverName), 'no duplicate mount in one Agent')
+          connections.set(config.serverName, config)
+          return { async dispose() {
+            disposed.push(id)
+            connections.delete(config.serverName)
+          } }
         },
       },
-      plugin(pluginTarget, config) {
-        mounted.push({ server: config.serverName, cwd: config.cwd })
-        return {
-          config,
-          dispose() {
-            disposed.push({ server: config.serverName, cwd: config.cwd })
-          },
-        }
-      },
-      get(name) {
-        if (name === 'connection') {
-          return {
-            rpc: {
-              handle(channel, handler) {
-                if (channel === '/mcp-skill-manager') rpcHandler = handler
-              },
-            },
-          }
-        }
-        if (name === 'workspaceRegistry') {
-          return {
-            list: () => [
-              { path: projA, sessionIds: ['session-a'] },
-              { path: projB, sessionIds: ['session-b'] },
-              { path: projEmpty, sessionIds: ['session-empty'] },
-            ],
-          }
-        }
-        return undefined
-      },
     }
-
-    plugin.apply(mockCtx)
-
-    // 1. Visit Project A session: mounts tool-a only
-    const resA = await rpcHandler('list', { sessionId: 'session-a' })
-    assert.strictEqual(resA.ok, true)
-    assert.strictEqual(resA.value.projectRoot, projA)
-    assert.strictEqual(resA.value.projectMcps.length, 1)
-    assert.strictEqual(resA.value.projectMcps[0].serverName, 'tool-a')
-    assert.strictEqual(mounted.length, 1)
-    assert.ok(mounted[0].server.startsWith('tool-a-'))
-    assert.strictEqual(disposed.length, 0)
-
-    // 2. Visit Project B session: mounts tool-b; MUST NOT dispose tool-a from Project A!
-    const resB = await rpcHandler('list', { sessionId: 'session-b' })
-    assert.strictEqual(resB.ok, true)
-    assert.strictEqual(resB.value.projectRoot, projB)
-    assert.strictEqual(resB.value.projectMcps.length, 1)
-    assert.strictEqual(resB.value.projectMcps[0].serverName, 'tool-b')
-    // Both tool-a and tool-b remain active concurrently
-    assert.strictEqual(mounted.length, 2)
-    assert.ok(mounted[1].server.startsWith('tool-b-'))
-    assert.strictEqual(disposed.length, 0, 'Project A tools should NOT be killed when viewing Project B')
-
-    // 3. Visit Empty Project session: projectMcps is strictly empty, does not show tool-a or tool-b
-    const resEmpty = await rpcHandler('list', { sessionId: 'session-empty' })
-    assert.strictEqual(resEmpty.ok, true)
-    assert.strictEqual(resEmpty.value.projectRoot, projEmpty)
-    assert.deepStrictEqual(resEmpty.value.projectMcps, [], 'Empty project should have zero project MCPs')
-    assert.strictEqual(disposed.length, 0, 'No tools killed by merely opening empty project')
-
-    // 4. Toggle tool-a in Project A to disabled: only tool-a in Project A is disposed
-    const toggleA = await rpcHandler('toggle-mcp', {
-      id: 'project:tool-a',
-      serverName: 'tool-a',
-      enabled: false,
-      scope: 'project',
-      sessionId: 'session-a',
-      configPath: path.join(projA, '.agents', 'mcp.json'),
-    })
-    assert.strictEqual(toggleA.ok, true)
-    assert.strictEqual(disposed.length, 1)
-    assert.ok(disposed[0].server.startsWith('tool-a-'))
-  } finally {
-    if (previousDshHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousDshHome
-    fs.rmSync(tmpRoot, { recursive: true, force: true })
+    states.set(agent, connections)
+    return agent
   }
+  return {
+    host, newAgent, disposed,
+    create: agent => handlers.get('agent/created')({ agent }),
+    remove: agent => handlers.get('agent/disposed')({ agent }),
+    rpc: (...args) => rpc(...args),
+    dispose: () => disposeManager(),
+    active: agent => [...states.get(agent)],
+  }
+}
+
+test('project MCP mounts in Agent scopes only; list is read-only and toggling affects only the matching project', async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'test-proj-scope-'))
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }))
+  const project = name => path.join(tmpRoot, name)
+  const config = cwd => path.join(cwd, '.agents', 'mcp.json')
+  for (const name of ['a', 'b']) {
+    const cwd = project(name)
+    fs.mkdirSync(path.dirname(config(cwd)), { recursive: true })
+    fs.writeFileSync(config(cwd), JSON.stringify({ mcpServers: { tool: { command: 'node', args: [name] } } }))
+  }
+  const h = makeScopedHost()
+  const a = h.newAgent('a', project('a')) // Backfilled when the manager loads.
+  await plugin.apply(h.host)
+  t.after(() => h.dispose())
+  assert.strictEqual(h.active(a).length, 1)
+  await h.create(a) // Creation/backfill can overlap and must not duplicate mounts.
+
+  const b = h.newAgent('b', project('b'))
+  const empty = h.newAgent('empty', project('empty'))
+  const list = await h.rpc('list', { sessionId: 'b' })
+  assert.strictEqual(list.value.projectMcps[0].serverName, 'tool')
+  assert.deepStrictEqual(h.active(b), [], 'listing config does not spawn an MCP server')
+  fs.symlinkSync(project('a'), project('alias-a'), 'junction')
+  const a2 = h.newAgent('a2', project('alias-a'))
+  await Promise.all([h.create(b), h.create(a2), h.create(empty)])
+  const args = agent => h.active(agent).map(([, c]) => c.args)
+  assert.deepStrictEqual([args(a), args(a2), args(b), args(empty)], [[['a']], [['a']], [['b']], []])
+
+  const payload = { id: 'project:tool', serverName: 'tool', scope: 'project', sessionId: 'a', configPath: config(project('a')) }
+  const toggleOff = await h.rpc('toggle-mcp', { ...payload, enabled: false })
+  assert.strictEqual(toggleOff.ok, true)
+  assert.strictEqual(JSON.parse(fs.readFileSync(payload.configPath, 'utf8')).mcpServers.tool.disabled, true)
+  assert.deepStrictEqual([args(a), args(a2), args(b)], [[], [], [['b']]])
+  assert.deepStrictEqual(h.disposed.sort(), ['a', 'a2'])
+
+  const toggleOn = await h.rpc('toggle-mcp', { ...payload, enabled: true })
+  assert.strictEqual(toggleOn.ok, true)
+  assert.strictEqual(JSON.parse(fs.readFileSync(payload.configPath, 'utf8')).mcpServers.tool.disabled, undefined)
+  assert.deepStrictEqual([args(a), args(a2), args(b)], [[['a']], [['a']], [['b']]])
+
+  h.remove(a)
+  assert.deepStrictEqual([args(a), args(a2), args(b)], [[], [['a']], [['b']]])
+  await h.dispose()
+  assert.deepStrictEqual([args(a2), args(b)], [[], []])
 })
 
-test('hash naming: appends project path hash to serverName to prevent collision between identical MCP names in different projects', async () => {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'test-hash-naming-'))
-  const projA = path.join(tmpRoot, 'project-a')
-  const projB = path.join(tmpRoot, 'project-b')
-  const dshHome = path.join(tmpRoot, 'global-dsh')
-
-  const previousDshHome = process.env.DSH_HOME
-
-  try {
-    process.env.DSH_HOME = dshHome
-    fs.mkdirSync(path.join(projA, '.agents'), { recursive: true })
-    fs.mkdirSync(path.join(projB, '.agents'), { recursive: true })
-    fs.mkdirSync(dshHome, { recursive: true })
-    fs.writeFileSync(path.join(dshHome, 'cordis.patch.yml'), '- insert: []\n', 'utf8')
-
-    // Both projects configure an identical serverName: "kwin-mcp"
-    fs.writeFileSync(
-      path.join(projA, '.agents', 'mcp.json'),
-      JSON.stringify({ mcpServers: { 'kwin-mcp': { command: 'uvx', args: ['kwin-mcp'] } } }),
-      'utf8'
-    )
-    fs.writeFileSync(
-      path.join(projB, '.agents', 'mcp.json'),
-      JSON.stringify({ mcpServers: { 'kwin-mcp': { command: 'uvx', args: ['kwin-mcp'] } } }),
-      'utf8'
-    )
-
-    const mounted = []
-    const fakePlugin = { name: '@deepseek-ai/dsh-mcp-client' }
-
-    let rpcHandler = null
-    const mockCtx = {
-      root: {
-        registry: {
-          get(name) {
-            if (name === '@deepseek-ai/dsh-mcp-client') return fakePlugin
-            return undefined
-          },
-        },
-      },
-      plugin(pluginTarget, config) {
-        mounted.push({ serverName: config.serverName, cwd: config.cwd })
-        return { config, dispose() {} }
-      },
-      get(name) {
-        if (name === 'connection') {
-          return {
-            rpc: {
-              handle(channel, handler) {
-                if (channel === '/mcp-skill-manager') rpcHandler = handler
-              },
-            },
-          }
-        }
-        if (name === 'workspaceRegistry') {
-          return {
-            list: () => [
-              { path: projA, sessionIds: ['session-a'] },
-              { path: projB, sessionIds: ['session-b'] },
-            ],
-          }
-        }
-        return undefined
-      },
-    }
-
-    plugin.apply(mockCtx)
-
-    // Mount Project A
-    await rpcHandler('list', { sessionId: 'session-a' })
-    assert.strictEqual(mounted.length, 1)
-
-    // Mount Project B (same serverName)
-    await rpcHandler('list', { sessionId: 'session-b' })
-    assert.strictEqual(mounted.length, 2)
-
-    // Both must be mounted, but with distinct scoped hash suffixes
-    assert.ok(mounted[0].serverName.startsWith('kwin-mcp-'))
-    assert.ok(mounted[1].serverName.startsWith('kwin-mcp-'))
-    assert.notStrictEqual(mounted[0].serverName, mounted[1].serverName, 'Server names must be distinct!')
-
-    // Both names must satisfy DSH length and pattern constraints
-    const dshPattern = /^[A-Za-z0-9_-]{1,32}$/
-    assert.ok(dshPattern.test(mounted[0].serverName))
-    assert.ok(dshPattern.test(mounted[1].serverName))
-    assert.ok(mounted[0].serverName.length <= 32)
-    assert.ok(mounted[1].serverName.length <= 32)
-  } finally {
-    if (previousDshHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousDshHome
-    fs.rmSync(tmpRoot, { recursive: true, force: true })
-  }
+test('project MCP keeps compatibility with existing public tool names', () => {
+  const cwd = path.resolve('project')
+  const serverName = plugin.toScopedServerName('a'.repeat(40), cwd)
+  assert.match(serverName, /^a{27}-[a-f0-9]{4}$/)
+  assert.strictEqual(serverName.slice(-4), plugin.getProjectHash(cwd))
 })
 
 test('global MCP: turning off a global MCP immediately disposes its running fiber in Cordis', async () => {
@@ -1507,68 +1283,4 @@ test('global MCP: turning off a global MCP immediately disposes its running fibe
     else process.env.DSH_HOME = previousDshHome
     fs.rmSync(tmpRoot, { recursive: true, force: true })
   }
-})
-
-
-test('session-level tool isolation: LLM assembly strictly filters out project MCP tools belonging to other projects', async () => {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'test-tool-filter-'))
-  const projA = path.join(tmpRoot, 'project-a')
-  const projB = path.join(tmpRoot, 'project-b')
-  const projEmpty = path.join(tmpRoot, 'project-empty')
-
-  fs.mkdirSync(projA, { recursive: true })
-  fs.mkdirSync(projB, { recursive: true })
-  fs.mkdirSync(projEmpty, { recursive: true })
-
-  const hashA = plugin.getProjectHash(projA)
-  const hashB = plugin.getProjectHash(projB)
-
-  let assembleHandler = null
-  const mockCtx = {
-    on(eventName, handler) {
-      if (eventName === 'system-prompt/assemble') assembleHandler = handler
-    },
-    get(name) {
-      if (name === 'connection') return { rpc: { handle() {} } }
-      return undefined
-    },
-  }
-
-  plugin.apply(mockCtx)
-  assert.ok(typeof assembleHandler === 'function')
-
-  const candidateTools = [
-    { name: 'global_bash', description: 'built-in' },
-    { name: `mcp__kwin-mcp-${hashA}__screenshot`, description: 'Proj A Tool' },
-    { name: `mcp__postgres-${hashB}__query`, description: 'Proj B Tool' },
-  ]
-
-  // 1. In Project A session: only global and Project A tools survive
-  const contextA = { agent: { session: { header: { cwd: projA } } } }
-  const resA = await assembleHandler({}, contextA, () => Promise.resolve({ tools: [...candidateTools] }))
-  assert.deepStrictEqual(
-    resA.tools.map((t) => t.name),
-    ['global_bash', `mcp__kwin-mcp-${hashA}__screenshot`],
-    'Project A session must NOT see Project B tools!'
-  )
-
-  // 2. In Project B session: only global and Project B tools survive
-  const contextB = { agent: { session: { header: { cwd: projB } } } }
-  const resB = await assembleHandler({}, contextB, () => Promise.resolve({ tools: [...candidateTools] }))
-  assert.deepStrictEqual(
-    resB.tools.map((t) => t.name),
-    ['global_bash', `mcp__postgres-${hashB}__query`],
-    'Project B session must NOT see Project A tools!'
-  )
-
-  // 3. In Empty Project session: all project tools are filtered out!
-  const contextEmpty = { agent: { session: { header: { cwd: projEmpty } } } }
-  const resEmpty = await assembleHandler({}, contextEmpty, () => Promise.resolve({ tools: [...candidateTools] }))
-  assert.deepStrictEqual(
-    resEmpty.tools.map((t) => t.name),
-    ['global_bash'],
-    'Empty project must NOT see any other project tools!'
-  )
-
-  fs.rmSync(tmpRoot, { recursive: true, force: true })
 })

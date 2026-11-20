@@ -10,7 +10,7 @@ DeepSeek Harness (DSH) Web 插件：在输入框右侧（模型选择器左侧�
 - ⚡ **即时生效的开关控制**：
   - **Skills 开关**：开启时位于 `skills` 目录，关闭时即时移入同级 `skills-disable` 目录，避开 DSH 检索规则，无需重启即刻启停。
   - **MCP 开关**：
-    - **项目级 MCP**：自动探测当前项目中的 `.agents/mcp.json`、`.dsh/mcp.json` 或根目录 `mcp.json`。开启时通过 Cordis 动态挂载插件并拉起工具，关闭时置为 `disabled: true` 并调用 `fork.dispose()` 彻底销毁子进程与工具注册，**未激活时完全不污染 LLM 上下文**。
+    - **项目级 MCP**：自动探测当前项目中的 `.agents/mcp.json`、`.dsh/mcp.json` 或根目录 `mcp.json`。仅在所属项目的会话作用域挂载；普通模式的工具列表和 PTC 的 SDK 都不会看到其他项目的 MCP。关闭时写入 `disabled: true` 并卸载本项目会话的连接。
     - **全局与 Profile 级 MCP**：支持用户级通用配置 `~/.agents/mcp.json` 与 DSH 补丁 `~/.dsh/cordis.patch.yml`，修改时即时落盘与切换 `disabled: true` 属性。
 - 📂 **点击直接打开对应文件夹**：
   - 点击列表中的任意 Skill，直接唤起系统默认文件管理器（macOS Finder / Windows 资源管理器 / Linux 文件管理器）打开该技能目录或所在文件夹。
@@ -33,10 +33,7 @@ DeepSeek Harness (DSH) Web 插件：在输入框右侧（模型选择器左侧�
   "mcpServers": {
     "project-db-tools": {
       "command": "node",
-      "args": ["./scripts/db-mcp.js"],
-      "env": {
-        "DB_PORT": "5432"
-      }
+      "args": ["./scripts/db-mcp.js"]
     },
     "project-script": {
       "command": "./bin/my-tool",
@@ -47,6 +44,7 @@ DeepSeek Harness (DSH) Web 插件：在输入框右侧（模型选择器左侧�
 ```
 
 - **未激活时不挂载**：带有 `"disabled": true` 的服务在会话中不会拉起子进程，也不会将其工具暴露给模型上下文。
+- **会话级连接**：在项目根目录打开会话时才挂载；只打开管理面板不会启动 MCP。同一项目有多个活跃会话时，各会话各有一条连接。只对可信项目启用 MCP，`stdio` 会执行项目配置指定的本地命令。
 - **UI 即时启停**：在 Web 界面点击开关即可即刻热重载，并自动回写持久化到 `mcp.json`。
 - **开箱即用**：与 Cursor、Roo Code、Claude Code 等生态的项目级配置格式保持一致。
 
@@ -108,6 +106,15 @@ dsh web
   - `~/.agents/skills` 与 `~/.agents/skills-disable`
 
 > 💡 **启停逻辑**：停用某技能时，该技能目录或 `.md` 单文件会被平移到对应的 `skills-disable` 目录中；开启时移回 `skills`。
+>
+> 此面板只管理上述磁盘目录，不是模型实际收到的完整 Skill 目录。DSH Web 自带的 `office`、`office-docx`、`office-pptx`、`office-xlsx`，以及其他插件或预设提供的 Skill 不在此面板内。旧会话也可能保留先前的目录提示；排查当前实际可用列表时，请用同一项目的新会话对照。
+
+如果不想让 Web 注入自带的 Office Skills，可在 `~/.dsh/profiles/web/cordis.patch.yml` 加入下面的顶层条目，重启 Web 后用新会话验证：
+
+```yaml
+- id: skill-office
+  disabled: true
+```
 
 ### 2. MCP 配置规则
 
@@ -120,12 +127,8 @@ dsh web
 
 ## 🔍 兼容性与静态验证说明
 
-- **宿主适配目标**：DeepSeek Harness `0.2.1-rc.5`（依赖 Cohort `0.2.1-rc.5`，Peer `^0.2.1-rc.5`）
-- **静态验证状态**：
-  - `pnpm run build`：通过（Rollup/tsdown 打包成功，纯净性检查通过）
-  - `pnpm run typecheck`：通过（0 错误）
-  - `pnpm run test`：通过（11/11 单元与隔离回归测试全部通过）
-- **运行时说明**：静态契约与隔离回归已全数验证，真实 DSH 0.2.1-rc.5 宿主环境端到端交互待运行时实际验证。
+- **项目 MCP 运行时验证**：DeepSeek Harness `0.2.2-rc.5`，使用原生 Agent 作用域挂载；已验证普通模式工具声明与 PTC SDK 隔离。
+- **开发验证**：`pnpm run build`、`pnpm run typecheck`、`pnpm test`。
 
 ---
 

@@ -24,16 +24,16 @@ export const name = 'mcp-skill-manager'
 // RPC registration delegates to the Host web server through Connection.rpc.
 export const inject = ['connection', 'webServer']
 
-/** Walk up filesystem looking for .git or project markers */
-async function findProjectRoot(startDir: string): Promise<string> {
-  let current = path.resolve(startDir)
+/** Match the filesystem Skill provider's nearest .git root rule. */
+async function findSkillProjectRoot(cwd: string): Promise<string> {
+  let current = cwd
   while (true) {
     try {
-      const gitStat = await fs.promises.stat(path.join(current, '.git'))
-      if (gitStat) return current
+      await fs.promises.stat(path.join(current, '.git'))
+      return current
     } catch {}
     const parent = path.dirname(current)
-    if (parent === current) return startDir
+    if (parent === current) return cwd
     current = parent
   }
 }
@@ -190,7 +190,7 @@ export function getAllowedPatchPaths(
   agentsHome?: string,
   workspaceRoots?: string[],
 ): AllowedPatchPaths {
-  const profileContext = (ctx.get('profileContext') || (ctx as any).profileContext) as {
+  const profileContext = ctx.get('profileContext') as {
     patchPath?: string
     home?: string
     dir?: string
@@ -312,7 +312,7 @@ export async function readMcpsFromJsonFile(
         const cfg = rawConfig as Record<string, any>
         const command = typeof cfg.command === 'string' ? cfg.command : undefined
         const url = typeof cfg.url === 'string' ? cfg.url : undefined
-        const transport = typeof cfg.transport === 'string' ? cfg.transport : (url ? 'sse' : 'stdio')
+        const transport = typeof cfg.transport === 'string' ? cfg.transport : (url ? 'streamable-http' : 'stdio')
         let args: string[] | undefined
         if (Array.isArray(cfg.args)) {
           args = cfg.args.map((a) => String(a))
@@ -607,15 +607,13 @@ let cachedMcpClientPlugin: any = null
 
 /** Safe resolver for the @deepseek-ai/dsh-mcp-client plugin without uninjected property access */
 export async function resolveMcpClientPlugin(ctx: Context): Promise<any> {
-  if (cachedMcpClientPlugin) return cachedMcpClientPlugin
-
   // 1. Try finding from active Cordis registry
   try {
     const registry = (ctx as any).root?.registry || (ctx as any).registry
     if (registry && typeof registry.get === "function") {
       try {
         const found = registry.get("@deepseek-ai/dsh-mcp-client")
-        if (found) return found
+        if (typeof found?.apply === 'function' || typeof found === 'function') return found
       } catch {}
     }
     if (registry && typeof registry.values === 'function') {
@@ -626,17 +624,18 @@ export async function resolveMcpClientPlugin(ctx: Context): Promise<any> {
             runtime.name === 'dsh-mcp-client' ||
             runtime.name === '@deepseek-ai/dsh-mcp-client')
         ) {
-          cachedMcpClientPlugin = {
+          return {
             name: runtime.name || 'mcp-client',
             apply: runtime.callback,
             Config: runtime.Config,
             inject: ['tools'],
           }
-          return cachedMcpClientPlugin
         }
       }
     }
   } catch {}
+
+  if (cachedMcpClientPlugin) return cachedMcpClientPlugin
 
   // 2. Direct package import
   try {
@@ -690,7 +689,7 @@ export async function resolveMcpClientPlugin(ctx: Context): Promise<any> {
   return null
 }
 
-/** Runtime manager to dynamically mount/unmount Project MCP Client instances in Cordis */
+const scopedMcpFibers = new WeakSet<object>()
 /** Find and dispose any running global MCP Client fiber in Cordis matching serverName */
 export function disposeGlobalMcp(ctx: Context, serverName: string): boolean {
   let disposed = false
@@ -707,7 +706,7 @@ export function disposeGlobalMcp(ctx: Context, serverName: string): boolean {
           if (runtime.fibers && typeof runtime.fibers[Symbol.iterator] === 'function') {
             for (const fiber of Array.from(runtime.fibers)) {
               const fiberConfig = (fiber as any)?.config
-              if (fiberConfig && fiberConfig.serverName === serverName) {
+              if (!scopedMcpFibers.has(fiber as object) && fiberConfig?.serverName === serverName) {
                 try {
                   if (typeof (fiber as any).dispose === 'function') {
                     ;(fiber as any).dispose()
@@ -730,13 +729,11 @@ export function disposeGlobalMcp(ctx: Context, serverName: string): boolean {
 
 /** Compute a stable 4-character hex hash from projectRoot for namespace collision avoidance */
 export function getProjectHash(projectRoot: string): string {
-  const resolved = path.resolve(projectRoot)
-  const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved
-  return createHash('sha256').update(key).digest('hex').slice(0, 4)
+  return createHash('sha256').update(projectKey(projectRoot)).digest('hex').slice(0, 4)
 }
 
 /**
- * Generate a collision-safe runtime serverName under DSH length constraint (max 32 chars).
+ * Keep existing public tool names under DSH's length limit; scope, not the hash, isolates tools.
  * Example: "kwin-mcp" -> "kwin-mcp-a1b2"
  */
 export function toScopedServerName(serverName: string, projectRoot: string): string {
@@ -746,256 +743,154 @@ export function toScopedServerName(serverName: string, projectRoot: string): str
   return `${base}-${hash}`
 }
 
-export class ProjectMcpRuntime {
-  // Key: normalizedProjectRoot -> Map<serverName, Fork>
-  private projectForks = new Map<string, Map<string, any>>()
+function projectKey(cwd: string): string {
+  const resolved = path.resolve(cwd)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
 
-  constructor(private ctx: Context) {
-    if (typeof (this.ctx as any).on === 'function') {
-      ;(this.ctx as any).on('dispose', () => {
-        this.disposeAll()
-      })
+// Workspace paths are canonical in DSH, while a session header can retain
+// the alias it was opened through. Match both sides by the physical root.
+async function canonicalProjectRoot(cwd: string): Promise<string> {
+  const resolved = path.resolve(cwd)
+  return fs.promises.realpath(resolved).catch(() => resolved)
+}
+
+interface ProjectAgent {
+  ctx: Context
+  session: { header: { cwd?: string } }
+}
+
+type McpFork = ReturnType<Context['plugin']>
+
+interface ProjectAgentState {
+  root: string
+  forks: Map<string, McpFork>
+  pending: Promise<void>
+  closed: boolean
+}
+
+/** Mount each connection in the owning Agent's scope, never the Host scope. */
+class ProjectMcpRuntime {
+  private readonly states = new Map<ProjectAgent, ProjectAgentState>()
+  private closed = false
+
+  constructor(
+    private readonly ctx: Context,
+    private readonly readProject: (root: string) => Promise<McpItem[]>,
+  ) {}
+
+  syncAgent(agent: ProjectAgent): Promise<void> {
+    const cwd = agent.session?.header?.cwd
+    // Project sessions are opened at the project root. Do not infer ownership
+    // from process.cwd(), workspace UI selection, or the Agent's mutable cwd.
+    if (this.closed || !cwd || !path.isAbsolute(cwd)) return Promise.resolve()
+    let state = this.states.get(agent)
+    if (!state) {
+      state = { root: path.resolve(cwd), forks: new Map(), pending: Promise.resolve(), closed: false }
+      this.states.set(agent, state)
     }
+    // Read at the head of the queue, so a toggle cannot apply an old snapshot
+    // over initialization or over a later toggle.
+    const current = state
+    current.pending = current.pending.then(async () => {
+      if (current.closed) return
+      current.root = await canonicalProjectRoot(current.root)
+      if (current.closed) return
+      const items = await this.readProject(current.root)
+      if (current.closed) return
+      const enabled = items.filter(item => item.enabled)
+      const names = new Set(enabled.map(item => item.serverName))
+      for (const [name, fork] of current.forks) {
+        if (!names.has(name)) {
+          await this.disposeFork(fork)
+          current.forks.delete(name)
+        }
+      }
+      await Promise.all(enabled.map(item => this.mount(agent, current, item)))
+    }).catch(error => {
+      console.warn(`[dsh-mcp-skill-manager] Project MCP sync failed for ${current.root}:`, error)
+    })
+    return current.pending
   }
 
-  private normalizeProjectRoot(projectRoot: string): string {
-    const resolved = path.resolve(projectRoot)
-    return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+  async syncProject(root: string): Promise<void> {
+    const key = projectKey(root)
+    await Promise.all([...this.states].map(async ([agent, state]) => {
+      const agentKey = projectKey(await canonicalProjectRoot(state.root))
+      if (agentKey === key && !state.closed) await this.syncAgent(agent)
+    }))
   }
 
-  public getKey(configPath: string, serverName: string): string {
-    return `${path.resolve(configPath)}:${serverName}`
-  }
-
-  async mount(item: McpItem, projectRoot: string): Promise<boolean> {
-    if (!item.configPath) return false
-    const rootKey = this.normalizeProjectRoot(projectRoot)
-    let forksMap = this.projectForks.get(rootKey)
-    if (!forksMap) {
-      forksMap = new Map()
-      this.projectForks.set(rootKey, forksMap)
-    }
-
-    // Unmount previous instance of this server in this project
-    this.unmount(item.serverName, projectRoot)
-
+  private async mount(agent: ProjectAgent, state: ProjectAgentState, item: McpItem): Promise<void> {
+    if (state.closed || state.forks.has(item.serverName)) return
+    let fork: McpFork | undefined
     try {
-      const mcpClientPlugin = await resolveMcpClientPlugin(this.ctx)
-
-      if (mcpClientPlugin) {
-        const mountCtx = typeof (this.ctx as any).root?.plugin === 'function' ? (this.ctx as any).root : this.ctx
-        if (typeof mountCtx.plugin === 'function') {
-          const runtimeServerName = toScopedServerName(item.serverName, projectRoot)
-          const fork = mountCtx.plugin(mcpClientPlugin, {
-            serverName: runtimeServerName,
-            transport: item.transport,
-            command: item.command,
-            args: item.args,
-            url: item.url,
-            cwd: path.resolve(projectRoot),
-            env: process.env,
-          })
-          forksMap.set(item.serverName, fork)
-          return true
-        }
-      } else {
-        console.warn(`[dsh-mcp-skill-manager] MCP client module could not be resolved for ${item.serverName}`)
+      const client = await resolveMcpClientPlugin(this.ctx)
+      if (state.closed) return
+      if (!client) throw new Error('DSH MCP client could not be resolved')
+      const transport = item.transport === 'stdio'
+        ? { transport: 'stdio', command: item.command, args: item.args ?? [], cwd: state.root }
+        : { transport: item.transport, url: item.url }
+      fork = agent.ctx.plugin(client, {
+        ...transport,
+        serverName: toScopedServerName(item.serverName, state.root),
+        // agent/created is awaited by DSH; a slow server must not block it indefinitely.
+        startupTimeoutMs: 5000,
+      })
+      scopedMcpFibers.add(fork.ctx?.fiber ?? fork)
+      state.forks.set(item.serverName, fork)
+      await fork
+    } catch (error) {
+      if (fork) {
+        await this.disposeFork(fork)
+        if (state.forks.get(item.serverName) === fork) state.forks.delete(item.serverName)
       }
-    } catch (err) {
-      console.warn(`[dsh-mcp-skill-manager] Dynamic mount failed for ${item.serverName} in ${projectRoot}:`, err)
-    }
-    return false
-  }
-
-  unmount(serverName: string, projectRoot?: string): boolean {
-    if (projectRoot) {
-      const rootKey = this.normalizeProjectRoot(projectRoot)
-      const forksMap = this.projectForks.get(rootKey)
-      if (forksMap && forksMap.has(serverName)) {
-        const fork = forksMap.get(serverName)
-        try {
-          if (typeof fork?.dispose === 'function') {
-            fork.dispose()
-          }
-        } catch (err) {
-          console.warn(`[dsh-mcp-skill-manager] Dynamic unmount error for ${serverName} in ${projectRoot}:`, err)
-        }
-        forksMap.delete(serverName)
-        return true
-      }
-      return false
-    }
-
-    // Search across all projects if projectRoot not specified
-    let unmounted = false
-    for (const map of this.projectForks.values()) {
-      if (map.has(serverName)) {
-        const fork = map.get(serverName)
-        try {
-          if (typeof fork?.dispose === 'function') {
-            fork.dispose()
-          }
-        } catch {}
-        map.delete(serverName)
-        unmounted = true
-      }
-    }
-    return unmounted
-  }
-
-  /**
-   * Reconcile mounted MCPs for a specific project ONLY.
-   * Other projects running in parallel are completely preserved and NOT disposed.
-   */
-  async syncProject(projectRoot: string, projectMcps: McpItem[]): Promise<void> {
-    const rootKey = this.normalizeProjectRoot(projectRoot)
-    let forksMap = this.projectForks.get(rootKey)
-    if (!forksMap) {
-      forksMap = new Map()
-      this.projectForks.set(rootKey, forksMap)
-    }
-
-    const desiredServers = new Set<string>()
-    const desiredItems: McpItem[] = []
-
-    for (const mcp of projectMcps) {
-      if (mcp.enabled) {
-        desiredServers.add(mcp.serverName)
-        desiredItems.push(mcp)
-      }
-    }
-
-    // 1. Dispose only the disabled or removed servers WITHIN THIS PROJECT
-    for (const [serverName, fork] of Array.from(forksMap.entries())) {
-      if (!desiredServers.has(serverName)) {
-        try {
-          if (typeof fork?.dispose === 'function') {
-            fork.dispose()
-          }
-        } catch (err) {
-          console.warn(`[dsh-mcp-skill-manager] Project ${projectRoot} unmount error for ${serverName}:`, err)
-        }
-        forksMap.delete(serverName)
-      }
-    }
-
-    // 2. Mount desired items for this project if not already mounted
-    for (const item of desiredItems) {
-      if (!forksMap.has(item.serverName)) {
-        await this.mount(item, projectRoot)
-      }
+      if (!state.closed) console.warn(`[dsh-mcp-skill-manager] Could not mount ${item.serverName} for ${state.root}:`, error)
     }
   }
 
-  getMountedCount(): number {
-    let total = 0
-    for (const map of this.projectForks.values()) {
-      total += map.size
+  private async disposeFork(fork: McpFork): Promise<void> {
+    try {
+      await fork.dispose()
+    } catch (error) {
+      console.warn('[dsh-mcp-skill-manager] Could not dispose project MCP:', error)
     }
-    return total
   }
 
-  isMounted(serverName: string, projectRoot?: string): boolean {
-    if (projectRoot) {
-      const rootKey = this.normalizeProjectRoot(projectRoot)
-      return Boolean(this.projectForks.get(rootKey)?.has(serverName))
-    }
-    for (const map of this.projectForks.values()) {
-      if (map.has(serverName)) return true
-    }
-    return false
+  async disposeAgent(agent: ProjectAgent): Promise<void> {
+    const state = this.states.get(agent)
+    if (!state) return
+    this.states.delete(agent)
+    state.closed = true
+    await Promise.all([...state.forks.values()].map(fork => this.disposeFork(fork)))
+    state.forks.clear()
   }
 
-  disposeAll(): void {
-    for (const map of this.projectForks.values()) {
-      for (const fork of map.values()) {
-        try {
-          if (typeof fork?.dispose === 'function') {
-            fork.dispose()
-          }
-        } catch {}
-      }
-      map.clear()
-    }
-    this.projectForks.clear()
+  async dispose(): Promise<void> {
+    this.closed = true
+    await Promise.all([...this.states.keys()].map(agent => this.disposeAgent(agent)))
   }
 }
 
-export function apply(ctx: Context): void {
+export async function apply(ctx: Context): Promise<void> {
   const connection = ctx.get('connection') as any
   const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
   const agentsHome = process.env.DSH_AGENTS_HOME || path.join(os.homedir(), '.agents')
-  const mcpRuntime = new ProjectMcpRuntime(ctx)
-
-  // Session-level Tool Isolation:
-  // Ensure that project-scoped MCP tools (suffixed with project hash) are ONLY visible to sessions
-  // belonging to that exact project, eliminating cross-project tool contamination.
-  if (typeof (ctx as any).on === 'function') {
-    ;(ctx as any).on('system-prompt/assemble', async (_assembly: any, context: any, next: any) => {
-      const res = await next()
-      try {
-        if (!res || !Array.isArray(res.tools)) return res
-        const session = context?.agent?.session
-        let sessionCwd = session?.header?.cwd
-        const sessionId = session?.id
-
-        if (!sessionCwd && sessionId) {
-          const workspaceRegistry = ctx.get('workspaceRegistry') as any
-          if (workspaceRegistry && typeof workspaceRegistry.list === 'function') {
-            const list = workspaceRegistry.list()
-            if (Array.isArray(list)) {
-              const ws = list.find((w: any) => Array.isArray(w.sessionIds) && w.sessionIds.includes(sessionId))
-              if (ws?.path) sessionCwd = ws.path
-            }
-          }
-        }
-
-        let currentHash: string | null = null
-        if (sessionCwd) {
-          const projectRoot = await findProjectRoot(sessionCwd)
-          if (projectRoot) currentHash = getProjectHash(projectRoot)
-        }
-
-        // Filter out any project MCP tools that belong to other projects
-        res.tools = res.tools.filter((tool: any) => {
-          if (!tool || typeof tool.name !== 'string') return true
-          const match = tool.name.match(/^mcp__.*-([a-f0-9]{4})__/)
-          if (match) {
-            const toolHash = match[1]
-            return currentHash !== null && toolHash === currentHash
-          }
-          return true
-        })
-      } catch (err) {
-        console.warn('[dsh-mcp-skill-manager] Tool isolation filter error:', err)
-      }
-      return res
+  const readProjectMcps = (root: string) => {
+    const { globalPatchPath, globalAgentsMcpPath, profilePatchPath } = getAllowedPatchPaths(ctx, dshHome, root, agentsHome)
+    return collectProjectMcps(root, new Set([globalPatchPath, globalAgentsMcpPath, profilePatchPath]
+      .filter((value): value is string => value !== undefined)))
+  }
+  const mcpRuntime = new ProjectMcpRuntime(ctx, readProjectMcps)
+  if (typeof ctx.effect === 'function') ctx.effect(() => () => mcpRuntime.dispose())
+  if (typeof ctx.on === 'function') {
+    ;(ctx as any).on('agent/created', async ({ agent }: { agent: ProjectAgent }) => {
+      await mcpRuntime.syncAgent(agent)
+    })
+    ;(ctx as any).on('agent/disposed', ({ agent }: { agent: ProjectAgent }) => {
+      void mcpRuntime.disposeAgent(agent)
     })
   }
-
-  // Guard against unauthorized cross-project tool execution
-  try {
-    const toolsService = ctx.get('tools') as any
-    if (toolsService && typeof toolsService.guard === 'function') {
-      toolsService.guard((exec: any) => {
-        if (!exec || typeof exec.name !== 'string') return undefined
-        const match = exec.name.match(/^mcp__.*-([a-f0-9]{4})__/)
-        if (match) {
-          const toolHash = match[1]
-          const sessionCwd = exec.agent?.session?.header?.cwd
-          if (!sessionCwd) return 'Denied: unable to verify session project root for project-level tool'
-          const expectedHash = getProjectHash(path.resolve(sessionCwd))
-          if (toolHash !== expectedHash) {
-            return `Denied: tool ${exec.name} belongs to another project and cannot be called from this session.`
-          }
-        }
-        return undefined
-      })
-    }
-  } catch {}
-
-
-
 
   if (connection && connection.rpc) {
     connection.rpc.handle(
@@ -1060,7 +955,7 @@ export function apply(ctx: Context): void {
             }
           }
 
-          const projectRoot = cwd ? await findProjectRoot(cwd) : null
+          const projectRoot = cwd ? await canonicalProjectRoot(cwd) : null
           const allowedPaths = getAllowedPatchPaths(ctx, dshHome, projectRoot || undefined, agentsHome, workspaceRoots)
 
           if (endpoint === 'list') {
@@ -1072,8 +967,9 @@ export function apply(ctx: Context): void {
             let projectMcps: McpItem[] = []
 
             if (projectRoot) {
-              const projectDshParent = path.join(projectRoot, '.dsh')
-              const projectAgentsParent = path.join(projectRoot, '.agents')
+              const skillRoot = await findSkillProjectRoot(projectRoot)
+              const projectDshParent = path.join(skillRoot, '.dsh')
+              const projectAgentsParent = path.join(skillRoot, '.agents')
               const [projectDshSkills, projectAgentsSkills] = await Promise.all([
                 globalSkillParents.has(skillParentKey(projectDshParent))
                   ? Promise.resolve([] as SkillItem[])
@@ -1084,16 +980,7 @@ export function apply(ctx: Context): void {
               ])
               projectSkills = sortByEnabled([...projectDshSkills, ...projectAgentsSkills])
 
-              // Project-level MCPs
-              const globalMcpPaths = new Set([
-                allowedPaths.globalPatchPath,
-                ...(allowedPaths.globalAgentsMcpPath ? [allowedPaths.globalAgentsMcpPath] : []),
-                ...(allowedPaths.profilePatchPath ? [allowedPaths.profilePatchPath] : []),
-              ])
-              projectMcps = sortByEnabled(await collectProjectMcps(projectRoot, globalMcpPaths))
-
-              // Reconcile and synchronize project-level MCPs for THIS project
-              await mcpRuntime.syncProject(projectRoot, projectMcps)
+              projectMcps = sortByEnabled(await readProjectMcps(projectRoot))
             }
 
             // 2. Global-level skills
@@ -1150,13 +1037,7 @@ export function apply(ctx: Context): void {
             // Dynamic Cordis mount/unmount synchronization for project MCPs
             const targetScope = payload.scope || (payload.configPath && allowedPaths.projectConfigPaths?.includes(path.resolve(payload.configPath)) ? 'project' : undefined)
             if (targetScope === 'project' && projectRoot) {
-              const globalMcpPaths = new Set([
-                allowedPaths.globalPatchPath,
-                ...(allowedPaths.globalAgentsMcpPath ? [allowedPaths.globalAgentsMcpPath] : []),
-                ...(allowedPaths.profilePatchPath ? [allowedPaths.profilePatchPath] : []),
-              ])
-              const updatedProjectMcps = await collectProjectMcps(projectRoot, globalMcpPaths)
-              await mcpRuntime.syncProject(projectRoot, updatedProjectMcps)
+              await mcpRuntime.syncProject(projectRoot)
             } else if (!payload.enabled && targetServerName) {
               // If a Global or Profile MCP is turned off, immediately dispose any running fiber in Cordis
               // so that the background process is terminated and tools are immediately unregistered from ctx.tools!
@@ -1192,4 +1073,6 @@ export function apply(ctx: Context): void {
       { authority: 'loopback' },
     )
   }
+  const agents: ProjectAgent[] = ctx.get('agents')?.list() ?? []
+  await Promise.all(agents.map(agent => mcpRuntime.syncAgent(agent)))
 }

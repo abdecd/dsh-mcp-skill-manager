@@ -18,40 +18,40 @@ window.__ModuleLoader__.load({
 			document.head.appendChild(tag);
 		}
 		var McpSkillManager_module_css_default = {
-			"titleArea": "_3hZ0nq_titleArea",
-			"itemCard": "_3hZ0nq_itemCard",
-			"itemDesc": "_3hZ0nq_itemDesc",
-			"badgeProject": "_3hZ0nq_badgeProject",
-			"listContainer": "_3hZ0nq_listContainer",
-			"title": "_3hZ0nq_title",
-			"badgeGlobal": "_3hZ0nq_badgeGlobal",
-			"badgeSkill": "_3hZ0nq_badgeSkill",
-			"header": "_3hZ0nq_header",
-			"loadingSpinner": "_3hZ0nq_loadingSpinner",
-			"cardList": "_3hZ0nq_cardList",
-			"spin": "_3hZ0nq_spin",
-			"switchThumbChecked": "_3hZ0nq_switchThumbChecked",
-			"tabBtn": "_3hZ0nq_tabBtn",
 			"itemName": "_3hZ0nq_itemName",
-			"itemInfo": "_3hZ0nq_itemInfo",
-			"itemCardDisabled": "_3hZ0nq_itemCardDisabled",
-			"itemTitleRow": "_3hZ0nq_itemTitleRow",
-			"tabBtnActive": "_3hZ0nq_tabBtnActive",
-			"itemBadge": "_3hZ0nq_itemBadge",
-			"tabs": "_3hZ0nq_tabs",
-			"popoverMenu": "_3hZ0nq_popoverMenu",
-			"iconBtn": "_3hZ0nq_iconBtn",
-			"popoverFadeIn": "_3hZ0nq_popoverFadeIn",
-			"searchInput": "_3hZ0nq_searchInput",
-			"itemAction": "_3hZ0nq_itemAction",
-			"switchTrack": "_3hZ0nq_switchTrack",
-			"switchTrackChecked": "_3hZ0nq_switchTrackChecked",
+			"title": "_3hZ0nq_title",
 			"emptyState": "_3hZ0nq_emptyState",
-			"switchThumb": "_3hZ0nq_switchThumb",
-			"switchTrackDisabled": "_3hZ0nq_switchTrackDisabled",
-			"filterBar": "_3hZ0nq_filterBar",
+			"itemCardDisabled": "_3hZ0nq_itemCardDisabled",
+			"switchThumbChecked": "_3hZ0nq_switchThumbChecked",
+			"tabs": "_3hZ0nq_tabs",
+			"switchTrack": "_3hZ0nq_switchTrack",
+			"listContainer": "_3hZ0nq_listContainer",
+			"header": "_3hZ0nq_header",
+			"searchInput": "_3hZ0nq_searchInput",
+			"itemInfo": "_3hZ0nq_itemInfo",
+			"itemTitleRow": "_3hZ0nq_itemTitleRow",
+			"spin": "_3hZ0nq_spin",
+			"tabBtnActive": "_3hZ0nq_tabBtnActive",
+			"cardList": "_3hZ0nq_cardList",
+			"itemDesc": "_3hZ0nq_itemDesc",
+			"itemCard": "_3hZ0nq_itemCard",
+			"badgeGlobal": "_3hZ0nq_badgeGlobal",
 			"badgeMcp": "_3hZ0nq_badgeMcp",
-			"headerActions": "_3hZ0nq_headerActions"
+			"popoverMenu": "_3hZ0nq_popoverMenu",
+			"headerActions": "_3hZ0nq_headerActions",
+			"iconBtn": "_3hZ0nq_iconBtn",
+			"tabBtn": "_3hZ0nq_tabBtn",
+			"badgeSkill": "_3hZ0nq_badgeSkill",
+			"switchTrackDisabled": "_3hZ0nq_switchTrackDisabled",
+			"itemBadge": "_3hZ0nq_itemBadge",
+			"switchThumb": "_3hZ0nq_switchThumb",
+			"switchTrackChecked": "_3hZ0nq_switchTrackChecked",
+			"loadingSpinner": "_3hZ0nq_loadingSpinner",
+			"filterBar": "_3hZ0nq_filterBar",
+			"titleArea": "_3hZ0nq_titleArea",
+			"badgeProject": "_3hZ0nq_badgeProject",
+			"itemAction": "_3hZ0nq_itemAction",
+			"popoverFadeIn": "_3hZ0nq_popoverFadeIn"
 		};
 		//#endregion
 		//#region src/client/Switch.tsx
@@ -593,9 +593,6 @@ window.__ModuleLoader__.load({
 					document.removeEventListener("keydown", handleKeyDown);
 				};
 			}, [open]);
-			(0, react.useEffect)(() => {
-				if (rpc && sessionId) rpc.call("/mcp-skill-manager", "list", { sessionId }).catch(() => {});
-			}, [rpc, sessionId]);
 			const popover = open ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)(McpSkillPopover, {
 				rpc,
 				sessionId,
