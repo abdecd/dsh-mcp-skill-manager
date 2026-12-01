@@ -16,13 +16,44 @@ DeepSeek Harness (DSH) Web 插件：在输入框右侧（模型选择器左侧�
   - 点击列表中的任意 Skill，直接唤起系统默认文件管理器（macOS Finder / Windows 资源管理器 / Linux 文件管理器）打开该技能目录或所在文件夹。
   - 点击任意 MCP 项，直接在文件管理器中打开其配置文件所在目录（项目级打开当前项目目录，全局级打开 `~/.dsh`）。
   - 开关按钮带有防冒泡机制，切换状态不会误触打开文件夹。
-- 🔍 **分类与关键词检索**：支持按关键字即时过滤，并支持按全部 / Skills / MCP 分类筛选。
+- 🔍 **分类与关键词检索**：支持按关键字即时过滤，可切换全部、Skills、MCP 和内置工具四个标签。
 - 📐 **与官方交互一致的 Popover 气泡**：贴合输入框自动计算弹出位置（上浮/下沉），无遮罩阻塞，支持点击外部区域或按下 `Esc` 键自动收起。
 - 层次清晰：严格优先展示**当前项目（Project）**资源，再展示**全局（Global）**资源。
 
----
+## 扩展管理与工具模式
 
----
+点击输入框右侧的 **扩展管理**。和 `game-hub` 一样，「全部」汇总 Skills 和 MCP，「内置工具」单独列出当前会话注册的 DSH 工具。搜索会过滤各页的条目及计数。项目、Profile 和全局资源通过行内标签区分。
+
+Skills 行保留启停开关，点击名称可以打开目录。MCP 服务与内置工具行在开关左侧提供三个模式按钮。选中的按钮高亮，鼠标悬停可查看名称。MCP 的设置应用于该服务的全部工具。
+
+| 按钮 | 模型如何调用 |
+| --- | --- |
+| ⚡ 直接调用 | 从下一次模型请求开始，直接看到并调用工具。 |
+| ◷ 按需加载 | 上下文中的 `<available-deferred-tools>` 列出当前步骤可加载的工具名。模型可调用 `tool_search` 按名称加载或按关键词搜索，命中的工具从下一步起可直接调用。 |
+| `</>` Code Mode | 运行时上下文提供当前步骤的内置工具 SDK、MCP 工具名和目录入口 `mcp_catalog`。模型可在 `run_code` 中按名称查看 MCP 参数并调用工具。 |
+
+普通预设默认直接调用，PTC 预设默认通过脚本调用。在两种会话里都可以混合使用三种模式。`skill`、`tool_search` 和 `run_code` 本身是直接入口；图片和视频读取工具支持直接调用或按需加载。禁用工具后，该工具的模式设置仍会保留。在普通模式下显式开启 `run_code`，也可以使用脚本做纯计算。
+
+MCP 模式保存在服务原配置的 `exposure` 字段中，取值为 `direct`、`deferred` 或 `codemode`。内置工具设置保存在会话项目的 `.agents/tools.json`，按工具名记录 `exposure` 和 `disabled`。同项目的活跃会话同步更新，重新打开会话也会读取设置。例如：
+
+```json
+{
+  "tools": {
+    "read": { "exposure": "direct" },
+    "web_fetch": { "exposure": "codemode" },
+    "write": { "disabled": true }
+  }
+}
+```
+
+在 `run_code` 里可按名称或描述搜索，也可以传入完整工具名查看输入和输出结构。目录每页最多 16 项，使用 `nextOffset` 翻页。
+
+```ts
+const { tools: matches } = await tools.mcp_catalog({ query: "weather" })
+return matches.length ? (await tools.mcp_catalog({ name: matches[0].name })).tools[0] : null
+```
+
+在插件的 Web Profile 配置中设置 `codeMode: false` 会停用扩展的模式管理，交回 DSH 预设处理工具调用。
 
 ## 🛠️ 项目级 MCP 配置规范
 

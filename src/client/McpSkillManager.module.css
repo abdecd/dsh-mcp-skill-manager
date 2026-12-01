@@ -355,3 +355,13 @@
   color: var(--dsw-alias-label-tertiary, #64748b);
   font-size: 12px;
 }
+
+.badgeBuiltin {
+  background: var(--dsw-alias-interactive-bg-hover, #8882);
+  color: var(--dsw-alias-label-secondary, #94a3b8);
+}
+
+.modes { display: flex; flex: none; gap: 1px; padding: 2px; border-radius: 7px; background: var(--dsw-alias-interactive-bg-hover, #8881); }
+.modes button { display: grid; place-items: center; width: 24px; height: 24px; border: 0; border-radius: 5px; padding: 0; background: transparent; color: var(--dsw-alias-label-secondary, #94a3b8); cursor: pointer; }
+.modes button[aria-pressed=true] { color: var(--dsw-alias-state-business-primary, #60a5fa); background: var(--dsw-alias-interactive-bg-hover-solid, #8883); }
+.modes button:disabled { cursor: default; opacity: .5; }

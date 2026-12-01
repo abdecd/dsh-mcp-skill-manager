@@ -1,12 +1,391 @@
 import { createRequire } from "node:module";
 import * as fs from "node:fs";
+import { promises } from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 //#region \0rolldown/runtime.js
 var __commonJSMin = (cb, mod) => () => (mod || (cb((mod = { exports: {} }).exports, mod), cb = null), mod.exports);
 var __require = /* #__PURE__ */ (() => createRequire(import.meta.url))();
+//#endregion
+//#region src/shared.ts
+/**
+* Shared types and RPC contract for dsh-mcp-skill-manager.
+*/
+const RPC_CHANNEL = "/mcp-skill-manager";
+/**
+* Sort items so that enabled items appear first, while preserving relative order (stable sort).
+*/
+function sortByEnabled(items) {
+	const enabled = [];
+	const disabled = [];
+	for (const item of items) if (item.enabled) enabled.push(item);
+	else disabled.push(item);
+	return [...enabled, ...disabled];
+}
+const exposures = [
+	"direct",
+	"deferred",
+	"codemode"
+];
+function isExposure(value) {
+	return exposures.some((mode) => mode === value);
+}
+//#endregion
+//#region src/code-mode.ts
+const catalogName = "mcp_catalog";
+const searchName = "tool_search";
+const scriptName = "run_code";
+const pageSize = 16;
+function allowedModes(name) {
+	if (name === searchName || name === scriptName || name === "skill") return ["direct"];
+	if (name === "read_image" || name === "read_video") return ["direct", "deferred"];
+	return exposures;
+}
+function discoveryTool(name, description, execute) {
+	return {
+		name,
+		description,
+		parameters: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				query: { type: "string" },
+				name: { type: "string" },
+				offset: { type: "integer" }
+			}
+		},
+		output: {
+			schema: {
+				type: "object",
+				properties: {
+					tools: {
+						type: "array",
+						items: {
+							type: "object",
+							properties: {
+								name: { type: "string" },
+								description: { type: "string" },
+								inputSchema: {},
+								outputSchema: {}
+							},
+							required: ["name", "description"]
+						}
+					},
+					nextOffset: { oneOf: [{ type: "integer" }, { type: "null" }] }
+				},
+				required: ["tools", "nextOffset"]
+			},
+			render: (_args, result) => [{
+				type: "text",
+				text: JSON.stringify(result)
+			}]
+		},
+		execute
+	};
+}
+function discover(args, entries, includeSchemas) {
+	if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("Expected a tool query");
+	const { name: rawName, query = "", offset = 0 } = args;
+	if (rawName !== void 0 && typeof rawName !== "string") throw new Error("Expected a tool name");
+	const name = rawName?.trim() || void 0;
+	if (typeof query !== "string" || typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) throw new Error("Expected a string query and a non-negative integer offset");
+	const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+	const matches = entries.filter((tool) => {
+		if (name !== void 0) return tool.name === name;
+		const text = (tool.name + " " + tool.description).toLowerCase();
+		return terms.every((term) => text.includes(term));
+	}).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+	if (name !== void 0 && !matches.length) throw new Error("Unknown tool in this step");
+	return {
+		tools: matches.slice(offset, offset + pageSize).map((tool) => name !== void 0 || includeSchemas ? {
+			name: tool.name,
+			description: tool.description,
+			inputSchema: tool.parameters,
+			outputSchema: tool.output.schema
+		} : {
+			name: tool.name,
+			description: tool.description.slice(0, 240)
+		}),
+		nextOffset: offset + pageSize < matches.length ? offset + pageSize : null
+	};
+}
+const shellKey = Symbol.for("dsh-mcp-skill-manager.executor");
+function bindExecutor(agent, inherited, executor) {
+	const owner = agent;
+	let shell = owner[shellKey];
+	if (!shell) {
+		shell = {};
+		const slot = shell;
+		const active = () => slot.current ?? inherited();
+		const prompt = agent.ctx.get("systemPrompt");
+		agent.ctx.get("tools").setExecutor({
+			describe: (defs) => active().describe(defs),
+			execute: (input) => active().execute(input),
+			sections: [["tools:ptc-only", "PTC_ONLY"], ["tools:sdk", "TOOLS_SDK"]].map(([name, order]) => ({
+				name,
+				order: prompt.getSectionOrder(order),
+				interpolate: false,
+				text: (defs) => {
+					const section = active().sections?.find((item) => item.name === name);
+					return typeof section?.text === "function" ? section.text(defs) : section?.text ?? "";
+				}
+			}))
+		});
+		owner[shellKey] = shell;
+	}
+	shell.current = executor;
+	return () => {
+		if (shell.current === executor) delete shell.current;
+	};
+}
+/** Compose the host's guarded Native pipeline and PTC transport around one Agent's admitted tools. */
+async function loadModeRuntime(ctx) {
+	const registry = ctx.get("tools");
+	const loader = ctx.get("loader");
+	if (typeof registry?.selectExecutor !== "function" || typeof loader?.import !== "function") return;
+	const [ptcModule, nativeModule, pipelineModule, scopeModule] = await Promise.all([
+		loader.import("@deepseek-ai/dsh-tool-executor-ptc"),
+		loader.import("@deepseek-ai/dsh-tool-executor-native"),
+		loader.import("@deepseek-ai/dsh-tools/pipeline"),
+		loader.import("@deepseek-ai/dsh-scope")
+	]);
+	if (typeof ptcModule.PtcExecutor?.prototype.requirePtcTransport !== "function") return;
+	const ptc = new ptcModule.PtcExecutor(ctx);
+	return (agent, initial) => {
+		const inherited = () => registry.selectExecutor(scopeModule.scopeParentOf(agent));
+		const supported = () => inherited() instanceof nativeModule.NativeToolExecutor || inherited() instanceof ptcModule.PtcExecutor;
+		if (!supported()) return;
+		let policy = initial;
+		const unlocked = /* @__PURE__ */ new Map();
+		const newlyDiscovered = /* @__PURE__ */ new WeakMap();
+		const defaultExposure = () => inherited() instanceof ptcModule.PtcExecutor ? "codemode" : "direct";
+		const setting = (name) => policy.settings.get(name);
+		const mode = (name) => {
+			if (name.startsWith("mcp__")) {
+				for (const [prefix, exposure] of policy.servers) if (name.startsWith(prefix)) return exposure;
+			}
+			const selected = setting(name)?.exposure ?? defaultExposure();
+			return allowedModes(name).includes(selected) ? selected : "direct";
+		};
+		const enabled = (name) => !setting(name)?.disabled;
+		const eligible = (defs, target) => defs.filter((d) => enabled(d.name) && mode(d.name) === target);
+		const view = (scope, set) => {
+			if (scope !== agent) return /* @__PURE__ */ new Map();
+			if (set) return set.view(agent);
+			const defs = registry.definitions(agent);
+			return new Map(defs.filter((d) => registry.executable(d.name, agent) === d).map((d) => [d.name, d]));
+		};
+		const catalog = discoveryTool(catalogName, "List or search Code Mode tools with {query, offset}; inspect input/output schemas with {name}.", async (args, exec) => {
+			const visible = view(exec.agent, exec.toolSet);
+			return discover(args, eligible([...visible.values()].filter((d) => d !== catalog), "codemode"), false);
+		});
+		const search = discoveryTool(searchName, "Load a tool from <available-deferred-tools> by passing its exact name in the name field, or search by query. Matches become directly callable on the next step.", async (args, exec) => {
+			const visible = view(exec.agent, exec.toolSet);
+			const result = discover(args, eligible([...visible.values()], "deferred"), true);
+			const justFound = exec.toolSet ? newlyDiscovered.get(exec.toolSet) ?? /* @__PURE__ */ new Set() : void 0;
+			for (const { name } of result.tools) {
+				const definition = visible.get(name);
+				if (unlocked.get(name) !== definition) justFound?.add(name);
+				unlocked.set(name, definition);
+			}
+			if (exec.toolSet && justFound) newlyDiscovered.set(exec.toolSet, justFound);
+			return result;
+		});
+		const scriptAvailable = (defs) => {
+			const disabled = setting(scriptName)?.disabled;
+			return disabled === void 0 ? defaultExposure() === "codemode" || eligible(defs, "codemode").length > 0 : !disabled;
+		};
+		const scriptProvider = () => inherited() instanceof ptcModule.PtcExecutor ? inherited() : ptc;
+		const transport = () => {
+			const original = scriptProvider().requirePtcTransport();
+			return {
+				...original,
+				execute: (args, exec) => original.execute(args, {
+					...exec,
+					toolSet: { view(scope) {
+						const admitted = view(scope, exec.toolSet);
+						const bindings = new Map(eligible([...admitted.values()], "codemode").map((d) => [d.name, d]));
+						if (scope === agent && enabled(scriptName)) bindings.set(catalogName, catalog);
+						else bindings.clear();
+						return bindings;
+					} }
+				})
+			};
+		};
+		const direct = (definition, set) => {
+			const name = definition.name;
+			if (!enabled(name)) return false;
+			const exposure = mode(name);
+			if (exposure === "direct") return true;
+			return exposure === "deferred" && unlocked.get(name) === definition && !(set && newlyDiscovered.get(set)?.has(name));
+		};
+		const pipeline = new pipelineModule.ToolExecutionPipeline(ctx, { get(name, scope, set) {
+			const visible = view(scope, set);
+			if (scope !== agent) return;
+			if (name === scriptName) return scriptAvailable([...visible.values()]) ? transport() : void 0;
+			if (name === searchName) return enabled(name) && eligible([...visible.values()], "deferred").length ? search : void 0;
+			const d = visible.get(name);
+			return d && direct(d, set) ? d : void 0;
+		} });
+		const project = (tool) => ({
+			name: tool.name,
+			description: tool.description,
+			parameters: tool.parameters
+		});
+		const sdkText = (defs) => {
+			if (!scriptAvailable(defs)) return "";
+			const bindings = eligible(defs, "codemode");
+			const schemas = [...bindings.filter((d) => !d.name.startsWith("mcp__")), catalog].map((d) => ({
+				...project(d),
+				output: d.output.schema
+			}));
+			const runtime = agent.ctx.get("ptcRuntime");
+			const text = runtime?.language === "python" ? ptcModule.renderToolsSdkPy(schemas) : ptcModule.renderToolsSdk(schemas, runtime?.programFormat);
+			const names = bindings.map((d) => d.name).filter((name) => name.startsWith("mcp__")).sort();
+			return [
+				text,
+				names.length ? [
+					"<available-codemode-mcp-tools>",
+					...names,
+					"</available-codemode-mcp-tools>"
+				].join("\n") : "",
+				"Inside run_code use mcp_catalog to inspect a binding by name, then call it through tools."
+			].filter(Boolean).join("\n\n");
+		};
+		const executor = {
+			describe(defs) {
+				const schemas = defs.filter((d) => direct(d)).map(project);
+				if (enabled(searchName) && eligible(defs, "deferred").length) schemas.push(project(search));
+				if (scriptAvailable(defs)) schemas.push(...scriptProvider().describe([]).schemas);
+				return {
+					schemas,
+					knownNames: [
+						...defs.map((d) => d.name),
+						searchName,
+						scriptName
+					]
+				};
+			},
+			execute: (input) => pipelineModule.executeToolBatch(input, pipeline, () => 10)
+		};
+		const active = () => supported() ? executor : inherited();
+		const detach = bindExecutor(agent, inherited, {
+			get sections() {
+				return active().sections ?? [];
+			},
+			describe: (defs) => active().describe(defs),
+			execute: (input) => active().execute(input)
+		});
+		const prompt = agent.ctx.get("systemPrompt");
+		function registerToolContext(name, order, render) {
+			const snapshots = /* @__PURE__ */ new WeakMap();
+			return prompt.context({
+				name,
+				order,
+				required: true,
+				interpolate: false,
+				text: ({ scope, toolSet, signal }) => {
+					if (scope !== agent || !supported()) return "";
+					if (!toolSet) return signal ? snapshots.get(signal) ?? "" : "";
+					const text = render([...toolSet.view(agent).values()]);
+					if (signal) snapshots.set(signal, text);
+					return text;
+				}
+			});
+		}
+		const order = prompt.getContextOrder("WORKING_DIRECTORY");
+		const removeDirectory = registerToolContext("available-deferred-tools", order + 1, (defs) => {
+			if (!enabled(searchName)) return "";
+			const names = eligible(defs, "deferred").map((d) => d.name).sort();
+			return names.length ? [
+				"<available-deferred-tools>",
+				...names,
+				"</available-deferred-tools>"
+			].join("\n") : "";
+		});
+		const removeSdk = registerToolContext("code-mode-sdk", order + 2, sdkText);
+		return {
+			detach() {
+				removeSdk();
+				removeDirectory();
+				detach();
+			},
+			defaultExposure,
+			update(next) {
+				policy = next;
+				for (const name of unlocked.keys()) if (!enabled(name) || mode(name) !== "deferred" || !enabled(searchName)) unlocked.delete(name);
+			},
+			builtins() {
+				const defs = registry.definitions(agent);
+				const items = defs.filter((d) => !d.name.startsWith("mcp__") && d.name !== searchName && d.name !== scriptName).map((d) => ({
+					id: d.name,
+					name: d.name,
+					description: d.description,
+					enabled: enabled(d.name),
+					exposure: mode(d.name),
+					modes: allowedModes(d.name)
+				}));
+				const special = [[searchName, "搜索按需加载的工具"], [scriptName, "运行脚本并调用 Code Mode 工具"]].map(([name, description]) => ({
+					id: name,
+					name,
+					description,
+					enabled: name === scriptName ? scriptAvailable(defs) : enabled(name),
+					exposure: "direct",
+					modes: ["direct"]
+				}));
+				return [...items, ...special];
+			}
+		};
+	};
+}
+//#endregion
+//#region src/tool-settings.ts
+async function readDocument(file) {
+	try {
+		const doc = JSON.parse(await promises.readFile(file, "utf8"));
+		if (!doc || typeof doc !== "object" || Array.isArray(doc) || doc.tools !== void 0 && (!doc.tools || typeof doc.tools !== "object" || Array.isArray(doc.tools))) throw new Error("tools.json 配置格式无效");
+		return doc;
+	} catch (error) {
+		if (error.code === "ENOENT") return {};
+		throw error;
+	}
+}
+async function readSettings(file) {
+	const doc = await readDocument(file);
+	const settings = /* @__PURE__ */ new Map();
+	for (const [name, entry] of Object.entries(doc.tools ?? {})) {
+		if (!entry || typeof entry !== "object") continue;
+		const setting = {};
+		if ("disabled" in entry && typeof entry.disabled === "boolean") setting.disabled = entry.disabled;
+		if ("exposure" in entry && isExposure(entry.exposure)) setting.exposure = entry.exposure;
+		settings.set(name, setting);
+	}
+	return settings;
+}
+async function updateSetting(file, name, change) {
+	const doc = await readDocument(file);
+	const tools = doc.tools ?? {};
+	doc.tools = {
+		...tools,
+		[name]: {
+			...Object.hasOwn(tools, name) ? tools[name] : {},
+			...change
+		}
+	};
+	await promises.mkdir(path.dirname(file), { recursive: true });
+	const tmp = file + "." + randomUUID() + ".tmp";
+	try {
+		await promises.writeFile(tmp, JSON.stringify(doc, null, 2) + "\n", {
+			flag: "wx",
+			mode: 384
+		});
+		await promises.rename(tmp, file);
+	} finally {
+		await promises.rm(tmp, { force: true });
+	}
+}
 //#endregion
 //#region node_modules/.pnpm/yaml@2.9.0/node_modules/yaml/dist/nodes/identity.js
 var require_identity = /* @__PURE__ */ __commonJSMin(((exports) => {
@@ -6612,7 +6991,7 @@ var require_public_api = /* @__PURE__ */ __commonJSMin(((exports) => {
 	exports.stringify = stringify;
 }));
 //#endregion
-//#region src/shared.ts
+//#region src/index.ts
 var import_dist = (/* @__PURE__ */ __commonJSMin(((exports) => {
 	var composer = require_composer();
 	var Document = require_Document();
@@ -6659,22 +7038,6 @@ var import_dist = (/* @__PURE__ */ __commonJSMin(((exports) => {
 	exports.visit = visit.visit;
 	exports.visitAsync = visit.visitAsync;
 })))();
-/**
-* Shared types and RPC contract for dsh-mcp-skill-manager.
-*/
-const RPC_CHANNEL = "/mcp-skill-manager";
-/**
-* Sort items so that enabled items appear first, while preserving relative order (stable sort).
-*/
-function sortByEnabled(items) {
-	const enabled = [];
-	const disabled = [];
-	for (const item of items) if (item.enabled) enabled.push(item);
-	else disabled.push(item);
-	return [...enabled, ...disabled];
-}
-//#endregion
-//#region src/index.ts
 const name = "mcp-skill-manager";
 const inject = ["connection", "webServer"];
 /** Match the filesystem Skill provider's nearest .git root rule. */
@@ -6840,6 +7203,7 @@ async function readMcpsFromFile(cordisPatchPath, scope) {
 								const rawArgs = config.get("args");
 								if ((0, import_dist.isSeq)(rawArgs)) args = rawArgs.items.map((it) => String(it));
 							}
+							const exposure = (0, import_dist.isMap)(config) ? config.get("exposure") : void 0;
 							const disabled = Boolean(pluginItem.get("disabled"));
 							mcps.push({
 								id: `${scope}:${rawId || serverName}`,
@@ -6849,6 +7213,7 @@ async function readMcpsFromFile(cordisPatchPath, scope) {
 								command,
 								args,
 								url,
+								...isExposure(exposure) ? { exposure } : {},
 								enabled: !disabled,
 								scope,
 								configPath: path.resolve(cordisPatchPath)
@@ -6887,6 +7252,7 @@ async function readMcpsFromJsonFile(filePath, scope) {
 				command,
 				args,
 				url,
+				...isExposure(cfg.exposure) ? { exposure: cfg.exposure } : {},
 				enabled: !disabled,
 				scope,
 				configPath: path.resolve(filePath)
@@ -6930,7 +7296,8 @@ async function toggleJsonMcp(filePath, payload) {
 	const targetName = payload.serverName || rawId;
 	if (!targetName || !servers || typeof servers !== "object" || !servers[targetName]) throw new Error(`MCP server "${targetName}" not found in ${filePath}`);
 	const serverObj = servers[targetName];
-	if (payload.enabled) delete serverObj.disabled;
+	if ("exposure" in payload) serverObj.exposure = payload.exposure;
+	else if (payload.enabled) delete serverObj.disabled;
 	else serverObj.disabled = true;
 	await fs.promises.writeFile(filePath, JSON.stringify(json, null, 2) + "\n", "utf8");
 	return true;
@@ -6950,7 +7317,10 @@ async function toggleYamlMcp(candidatePath, payload, rawId) {
 					const config = pluginItem.get("config");
 					const serverName = (0, import_dist.isMap)(config) ? String(config.get("serverName") ?? "") : "";
 					if (rawId && id === rawId || payload.id && id === payload.id || payload.serverName && (serverName === payload.serverName || id === payload.serverName)) {
-						if (payload.enabled) pluginItem.delete("disabled");
+						if ("exposure" in payload) {
+							if (!(0, import_dist.isMap)(config)) throw new Error("MCP 服务缺少 config");
+							config.set("exposure", payload.exposure);
+						} else if (payload.enabled) pluginItem.delete("disabled");
 						else pluginItem.set("disabled", true);
 						modified = true;
 						break;
@@ -7260,7 +7630,7 @@ var ProjectMcpRuntime = class {
 		await Promise.all([...this.states.keys()].map((agent) => this.disposeAgent(agent)));
 	}
 };
-async function apply(ctx) {
+async function apply(ctx, config = {}) {
 	const connection = ctx.get("connection");
 	const dshHome = process.env.DSH_HOME || path.join(os.homedir(), ".dsh");
 	const agentsHome = process.env.DSH_AGENTS_HOME || path.join(os.homedir(), ".agents");
@@ -7272,6 +7642,73 @@ async function apply(ctx) {
 			profilePatchPath
 		].filter((value) => value !== void 0)));
 	};
+	const activeModes = /* @__PURE__ */ new Map();
+	const settingsFile = (root) => root ? path.join(root, ".agents", "tools.json") : path.join(agentsHome, "tools.json");
+	const globalMcps = async () => {
+		const paths = getAllowedPatchPaths(ctx, dshHome, void 0, agentsHome);
+		return (await Promise.all([
+			paths.profilePatchPath ? readMcpsFromFile(paths.profilePatchPath, "profile") : [],
+			readMcpsFromFile(paths.globalPatchPath, "global"),
+			paths.globalAgentsMcpPath ? readMcpsFromJsonFile(paths.globalAgentsMcpPath, "global") : []
+		])).flat();
+	};
+	const readPolicy = async (root) => {
+		const [settings, project, global] = await Promise.all([
+			readSettings(settingsFile(root)),
+			root ? readProjectMcps(root) : [],
+			globalMcps()
+		]);
+		const prefixes = /* @__PURE__ */ new Map();
+		for (const mcp of [...project, ...global]) {
+			const prefix = "mcp__" + (mcp.scope === "project" ? toScopedServerName(mcp.serverName, root) : mcp.serverName).replace(/[^A-Za-z0-9_-]/g, "_") + "__";
+			if (mcp.exposure && !prefixes.has(prefix)) prefixes.set(prefix, mcp.exposure);
+		}
+		return {
+			settings,
+			servers: new Map([...prefixes].sort(([a], [b]) => b.length - a.length))
+		};
+	};
+	let pending = Promise.resolve();
+	function serialize(operation) {
+		const task = pending.then(operation);
+		pending = task.then(() => {}, () => {});
+		return task;
+	}
+	if (config.codeMode !== false && typeof ctx.inject === "function") ctx.inject([
+		"tools",
+		"systemPrompt",
+		"ptcRuntime",
+		"loader",
+		"agents"
+	], async (scope) => {
+		const attach = await loadModeRuntime(scope);
+		if (!attach) return;
+		let closed = false;
+		const attachAgent = (agent) => serialize(async () => {
+			if (closed || activeModes.has(agent.session.id)) return;
+			const cwd = agent.session.header.cwd;
+			const root = cwd && path.isAbsolute(cwd) ? await canonicalProjectRoot(cwd) : "";
+			const policy = await readPolicy(root);
+			if (closed) return;
+			const modes = attach(agent, policy);
+			if (modes) activeModes.set(agent.session.id, {
+				agent,
+				modes,
+				root
+			});
+		}).catch((error) => console.warn("[dsh-mcp-skill-manager] Tool modes unavailable:", error));
+		scope.effect(() => () => {
+			closed = true;
+			for (const { modes } of activeModes.values()) modes.detach();
+			activeModes.clear();
+		});
+		scope.on("agent/created", ({ agent }) => attachAgent(agent));
+		scope.on("agent/disposed", ({ agent }) => serialize(async () => {
+			activeModes.get(agent.session.id)?.modes.detach();
+			activeModes.delete(agent.session.id);
+		}));
+		await Promise.all(scope.get("agents").list().map(attachAgent));
+	});
 	const mcpRuntime = new ProjectMcpRuntime(ctx, readProjectMcps);
 	if (typeof ctx.effect === "function") ctx.effect(() => () => mcpRuntime.dispose());
 	if (typeof ctx.on === "function") {
@@ -7318,8 +7755,33 @@ async function apply(ctx) {
 				if (workspaces.length === 1 && workspaces[0]?.path) cwd = workspaces[0].path;
 				else cwd = process.cwd();
 			}
-			const projectRoot = cwd ? await canonicalProjectRoot(cwd) : null;
+			const active = activeModes.get(payload?.sessionId);
+			const projectRoot = active?.root || (cwd ? await canonicalProjectRoot(cwd) : null);
 			const allowedPaths = getAllowedPatchPaths(ctx, dshHome, projectRoot || void 0, agentsHome, workspaceRoots);
+			if (endpoint === "set-mode" || endpoint === "toggle-builtin") {
+				if (!active) throw new Error("当前会话的工具模式不可用");
+				const { kind, id, exposure, enabled } = payload;
+				if (endpoint === "set-mode" ? !isExposure(exposure) : typeof enabled !== "boolean") throw new Error("无效的工具设置");
+				await serialize(async () => {
+					if (kind === "builtin") {
+						const item = active.modes.builtins().find((item) => item.id === id);
+						if (!item || endpoint === "set-mode" && item.modes && !item.modes.includes(exposure)) throw new Error("该工具不支持此设置");
+						await updateSetting(settingsFile(active.root), id, endpoint === "set-mode" ? { exposure } : { disabled: !enabled });
+					} else if (kind === "mcp" && endpoint === "set-mode") {
+						const target = (payload.scope === "project" && active.root ? await readProjectMcps(active.root) : await globalMcps()).find((m) => m.id === id && m.scope === payload.scope && m.configPath === payload.configPath);
+						if (!target) throw new Error("当前会话中找不到该 MCP 服务");
+						await toggleMcp(getAllowedPatchPaths(ctx, dshHome, active.root || void 0, agentsHome), {
+							...target,
+							exposure
+						});
+					} else throw new Error("不支持的扩展类型");
+					for (const entry of activeModes.values()) if (entry.root === active.root || kind === "mcp" && payload.scope !== "project") entry.modes.update(await readPolicy(entry.root));
+				});
+				return {
+					ok: true,
+					value: {}
+				};
+			}
 			if (endpoint === "list") {
 				const globalSkillParents = new Set([dshHome, agentsHome].map((parentDir) => skillParentKey(parentDir)));
 				let projectSkills = [];
@@ -7354,6 +7816,9 @@ async function apply(ctx) {
 					ok: true,
 					value: {
 						projectRoot,
+						modesAvailable: Boolean(active),
+						defaultExposure: active?.modes.defaultExposure() ?? "direct",
+						builtinTools: sortByEnabled(active?.modes.builtins() ?? []),
 						projectSkills,
 						globalSkills,
 						projectMcps,
@@ -7366,7 +7831,14 @@ async function apply(ctx) {
 				value: await toggleSkill(payload)
 			};
 			if (endpoint === "toggle-mcp") {
-				await toggleMcp(allowedPaths, payload);
+				const { id, serverName, enabled, scope, configPath } = payload;
+				await serialize(() => toggleMcp(allowedPaths, {
+					id,
+					serverName,
+					enabled,
+					scope,
+					configPath
+				}));
 				const rawId = payload.id ? payload.id.replace(/^(project|profile|global):/, "") : "";
 				const targetServerName = payload.serverName || rawId;
 				if ((payload.scope || (payload.configPath && allowedPaths.projectConfigPaths?.includes(path.resolve(payload.configPath)) ? "project" : void 0)) === "project" && projectRoot) await mcpRuntime.syncProject(projectRoot);

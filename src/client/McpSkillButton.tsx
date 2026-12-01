@@ -42,6 +42,7 @@ export function McpSkillButton({ rpc, sessionId }: McpSkillButtonProps): ReactNo
 
   const popover = open ? (
     <McpSkillPopover
+      key={sessionId}
       rpc={rpc}
       sessionId={sessionId}
       onClose={() => setOpen(false)}

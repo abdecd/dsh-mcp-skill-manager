@@ -9,7 +9,8 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react'
-import type { ManagerData, McpItem, SkillItem } from '../shared.ts'
+import type { ManagerData, McpItem, SkillItem, BuiltinItem, Exposure } from '../shared.ts'
+import { exposures, sortByEnabled } from '../shared.ts'
 import { Switch } from './Switch.tsx'
 import styles from './McpSkillManager.module.css'
 
@@ -28,6 +29,17 @@ export interface McpSkillPopoverProps {
 type ListItem =
   | { type: 'skill'; item: SkillItem }
   | { type: 'mcp'; item: McpItem }
+  | { type: 'builtin'; item: BuiltinItem }
+
+const tabs = { all: '全部', skill: 'Skills', mcp: 'MCP', builtin: '内置工具' } as const
+const modeLabels = { direct: '直接调用', deferred: '按需加载', codemode: 'Code Mode' } as const
+const modePaths = {
+  direct: 'M13 2 4 14h7l-1 8 10-13h-8z',
+  deferred: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z M12 6v6l4 2',
+  codemode: 'm7 7-5 5 5 5m10-10 5 5-5 5m-4-13-2 16',
+} as const
+type Tab = keyof typeof tabs
+
 
 type PopoverPosition = {
   left: number
@@ -56,33 +68,34 @@ export function McpSkillPopover({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
-  const [activeTab, setActiveTab] = useState<'all' | 'project' | 'global'>('all')
-  const [togglingIds, setTogglingIds] = useState<Set<string>>(new Set())
-
-  // Load list from Host
-  const loadData = async () => {
+  const [activeTab, setActiveTab] = useState<Tab>('all')
+  const busy = useRef(false)
+  const listRef = useRef<HTMLDivElement>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
+  async function update(endpoint?: string, payload?: object) {
+    if (busy.current) return
+    busy.current = true
     setLoading(true)
     setError(null)
     try {
-      if (!rpc) {
-        throw new Error('RPC 服务不可用')
+      if (!rpc) throw new Error('RPC 服务不可用')
+      if (endpoint) {
+        const result = await rpc.call('/mcp-skill-manager', endpoint, { ...payload, sessionId })
+        if (!result?.ok) throw new Error(result?.error?.message ?? '无法更新扩展')
       }
-      const res = await rpc.call('/mcp-skill-manager', 'list', { sessionId })
-      if (res && res.ok) {
-        setData(res.value)
-      } else {
-        throw new Error(res?.error?.message ?? '获取 MCP/Skill 列表失败')
-      }
-    } catch (err: any) {
-      setError(String(err?.message ?? err))
+      const result = await rpc.call('/mcp-skill-manager', 'list', { sessionId })
+      if (!result?.ok) throw new Error(result?.error?.message ?? '无法读取扩展')
+      setData(result.value)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
     } finally {
+      busy.current = false
       setLoading(false)
     }
   }
 
-  useEffect(() => {
-    loadData()
-  }, [sessionId])
+  useEffect(() => { void update(); searchRef.current?.focus() }, [sessionId])
+  useLayoutEffect(() => { if (listRef.current) listRef.current.scrollTop = 0 }, [activeTab, searchQuery])
 
   const menuRef = useRef<HTMLDivElement | null>(null)
   const [portalPosition, setPortalPosition] = useState<PopoverPosition | null>(null)
@@ -181,194 +194,37 @@ export function McpSkillPopover({
     }
   }, [anchorRef, portal, data, loading, error, searchQuery, activeTab])
 
-  // Toggle Skill
-  const handleToggleSkill = async (skill: SkillItem) => {
-    if (togglingIds.has(skill.id)) return
-    setTogglingIds((prev) => new Set(prev).add(skill.id))
-    const nextState = !skill.enabled
-
-    try {
-      const res = await rpc.call('/mcp-skill-manager', 'toggle-skill', {
-        path: skill.path,
-        parentDir: skill.parentDir,
-        filename: skill.filename,
-        isBundle: skill.isBundle,
-        enabled: nextState,
-        sessionId,
-      })
-
-      if (res && res.ok) {
-        setData((prev) => {
-          if (!prev) return prev
-          const updater = (items: SkillItem[]) =>
-            items.map((it) =>
-              it.id === skill.id
-                ? { ...it, enabled: nextState, path: res.value.newPath }
-                : it,
-            )
-          return {
-            ...prev,
-            projectSkills: updater(prev.projectSkills),
-            globalSkills: updater(prev.globalSkills),
-          }
-        })
-      } else {
-        alert(`切换技能失败: ${res?.error?.message ?? '未知错误'}`)
-      }
-    } catch (err: any) {
-      alert(`切换技能失败: ${String(err?.message ?? err)}`)
-    } finally {
-      setTogglingIds((prev) => {
-        const next = new Set(prev)
-        next.delete(skill.id)
-        return next
-      })
-    }
-  }
-
-  // Open folder in OS default file manager
-  const handleOpenFolder = async (targetPath?: string) => {
-    if (!targetPath) return
-    try {
-      await rpc.call('/mcp-skill-manager', 'open-folder', { path: targetPath })
-    } catch (err: any) {
-      console.warn('[dsh-mcp-skill-manager] 打开文件夹失败:', err)
-    }
-  }
-
-  // Toggle MCP
-  const handleToggleMcp = async (mcp: McpItem) => {
-    if (togglingIds.has(mcp.id)) return
-    setTogglingIds((prev) => new Set(prev).add(mcp.id))
-    const nextState = !mcp.enabled
-
-    try {
-      const res = await rpc.call('/mcp-skill-manager', 'toggle-mcp', {
-        id: mcp.id,
-        serverName: mcp.serverName,
-        enabled: nextState,
-        scope: mcp.scope,
-        configPath: mcp.configPath,
-        sessionId,
-      })
-
-      if (res && res.ok) {
-        setData((prev) => {
-          if (!prev) return prev
-          const updater = (list: McpItem[] = []) =>
-            list.map((it) => (it.id === mcp.id ? { ...it, enabled: nextState } : it))
-          return {
-            ...prev,
-            projectMcps: updater(prev.projectMcps),
-            globalMcps: updater(prev.globalMcps),
-          }
-        })
-      } else {
-        alert(`切换 MCP 失败: ${res?.error?.message ?? '未知错误'}`)
-      }
-    } catch (err: any) {
-      alert(`切换 MCP 失败: ${String(err?.message ?? err)}`)
-    } finally {
-      setTogglingIds((prev) => {
-        const next = new Set(prev)
-        next.delete(mcp.id)
-        return next
-      })
-    }
-  }
-
-  const query = searchQuery.trim().toLowerCase()
-
-  const filteredProjectSkills = useMemo(() => {
+  const entries = useMemo(() => {
     if (!data) return []
-    return data.projectSkills.filter(
-      (it) =>
-        !query ||
-        it.name.toLowerCase().includes(query) ||
-        it.description.toLowerCase().includes(query) ||
-        it.filename.toLowerCase().includes(query),
-    )
-  }, [data, query])
+    const rows: ListItem[] = [
+      ...[...data.projectSkills, ...data.globalSkills].map(item => ({ type: 'skill' as const, item })),
+      ...[...data.projectMcps, ...data.globalMcps].map(item => ({ type: 'mcp' as const, item })),
+      ...(data.builtinTools ?? []).map(item => ({ type: 'builtin' as const, item })),
+    ]
+    const query = searchQuery.trim().toLowerCase()
+    return sortByEnabled(rows.map(row => ({ ...row, enabled: row.item.enabled }))).filter(row => {
+      const text = row.type === 'mcp' ? [row.item.serverName, row.item.command, row.item.url, row.item.id]
+        : [row.item.name, row.item.description, row.item.id]
+      return text.some(value => value?.toLowerCase().includes(query))
+    })
+  }, [data, searchQuery])
+  const category = (row: ListItem, tab: Tab) => tab === 'all' ? row.type !== 'builtin' : row.type === tab
+  const visibleItems = entries.filter(row => category(row, activeTab))
 
-  const filteredGlobalSkills = useMemo(() => {
-    if (!data) return []
-    return data.globalSkills.filter(
-      (it) =>
-        !query ||
-        it.name.toLowerCase().includes(query) ||
-        it.description.toLowerCase().includes(query) ||
-        it.filename.toLowerCase().includes(query),
-    )
-  }, [data, query])
-
-  const filteredProjectMcps = useMemo(() => {
-    if (!data || !data.projectMcps) return []
-    return data.projectMcps.filter(
-      (it) =>
-        !query ||
-        it.serverName.toLowerCase().includes(query) ||
-        it.id.toLowerCase().includes(query) ||
-        (it.command && it.command.toLowerCase().includes(query)),
-    )
-  }, [data, query])
-
-  const filteredGlobalMcps = useMemo(() => {
-    if (!data) return []
-    return data.globalMcps.filter(
-      (it) =>
-        !query ||
-        it.serverName.toLowerCase().includes(query) ||
-        it.id.toLowerCase().includes(query) ||
-        (it.command && it.command.toLowerCase().includes(query)),
-    )
-  }, [data, query])
-
-  const profileMcpCount = data ? data.globalMcps.filter((m) => m.scope === 'profile').length : 0
-  const globalMcpOnlyCount = data ? data.globalMcps.filter((m) => m.scope === 'global').length : 0
-  const projectMcpCount = (data?.projectMcps?.length || 0) + profileMcpCount
-  const projectCount = (data ? data.projectSkills.length : 0) + projectMcpCount
-  const globalCount = (data ? data.globalSkills.length : 0) + globalMcpOnlyCount
-  const totalCount = projectCount + globalCount
-
-  // Combine into a single list: enabled items first, disabled items last,
-  // preserving original order within each group (stable partition).
-  const visibleItems = useMemo(() => {
-    const list: ListItem[] = []
-    if (activeTab === 'all' || activeTab === 'project') {
-      for (const skill of filteredProjectSkills) {
-        list.push({ type: 'skill', item: skill })
-      }
-      for (const mcp of filteredProjectMcps) {
-        list.push({ type: 'mcp', item: mcp })
-      }
-      for (const mcp of filteredGlobalMcps) {
-        if (mcp.scope === 'profile') {
-          list.push({ type: 'mcp', item: mcp })
-        }
-      }
-    }
-    if (activeTab === 'all' || activeTab === 'global') {
-      for (const mcp of filteredGlobalMcps) {
-        if (mcp.scope === 'global') {
-          list.push({ type: 'mcp', item: mcp })
-        }
-      }
-      for (const skill of filteredGlobalSkills) {
-        list.push({ type: 'skill', item: skill })
-      }
-    }
-
-    const enabled: ListItem[] = []
-    const disabled: ListItem[] = []
-    for (const entry of list) {
-      if (entry.item.enabled) {
-        enabled.push(entry)
-      } else {
-        disabled.push(entry)
-      }
-    }
-    return [...enabled, ...disabled]
-  }, [activeTab, filteredProjectSkills, filteredProjectMcps, filteredGlobalMcps, filteredGlobalSkills])
+  function toggle(row: ListItem) {
+    const enabled = !row.item.enabled
+    if (row.type === 'skill') {
+      const { path, parentDir, filename, isBundle } = row.item
+      void update('toggle-skill', { path, parentDir, filename, isBundle, enabled })
+    } else if (row.type === 'mcp') {
+      const { id, serverName, scope, configPath } = row.item
+      void update('toggle-mcp', { id, serverName, scope, configPath, enabled })
+    } else void update('toggle-builtin', { kind: 'builtin', id: row.item.id, enabled })
+  }
+  function setMode(row: ListItem, exposure: Exposure) {
+    void update('set-mode', { kind: row.type, id: row.item.id, exposure,
+      ...(row.type === 'mcp' ? { scope: row.item.scope, configPath: row.item.configPath } : {}) })
+  }
 
   const menuStyle: CSSProperties | undefined = portal
     ? {
@@ -410,7 +266,7 @@ export function McpSkillPopover({
           <button
             type="button"
             className={styles.iconBtn}
-            onClick={loadData}
+            disabled={loading} onClick={() => void update()}
             title="刷新"
             aria-label="刷新"
           >
@@ -443,149 +299,67 @@ export function McpSkillPopover({
       {/* Filter Bar */}
       <div className={styles.filterBar}>
         <input
-          type="text"
+          ref={searchRef}
+          type="search" aria-label="搜索扩展"
           className={styles.searchInput}
-          placeholder="搜索技能或 MCP 服务..."
+          placeholder="搜索技能、MCP 服务或内置工具..."
           value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
+          onChange={e => setSearchQuery(e.target.value)}
+          onKeyDown={e => { if (e.key === 'Enter') e.preventDefault() }}
         />
-        <div className={styles.tabs}>
-          <button
-            type="button"
-            className={`${styles.tabBtn} ${activeTab === 'all' ? styles.tabBtnActive : ''}`}
-            onClick={() => setActiveTab('all')}
-          >
-            全部 ({totalCount})
-          </button>
-          <button
-            type="button"
-            className={`${styles.tabBtn} ${activeTab === 'project' ? styles.tabBtnActive : ''}`}
-            onClick={() => setActiveTab('project')}
-          >
-            项目 ({projectCount})
-          </button>
-          <button
-            type="button"
-            className={`${styles.tabBtn} ${activeTab === 'global' ? styles.tabBtnActive : ''}`}
-            onClick={() => setActiveTab('global')}
-          >
-            全局 ({globalCount})
-          </button>
+        <div className={styles.tabs} role="group" aria-label="扩展类型">
+          {(Object.keys(tabs) as Tab[]).map(tab => <button type="button" key={tab}
+            aria-pressed={tab === activeTab}
+            className={`${styles.tabBtn} ${tab === activeTab ? styles.tabBtnActive : ''}`}
+            onClick={() => setActiveTab(tab)}>
+            {tabs[tab]} ({entries.filter(row => category(row, tab)).length})
+          </button>)}
         </div>
       </div>
-
-      {/* Single Compact List */}
-      <div className={styles.listContainer}>
-        {loading && !data ? (
-          <div className={styles.emptyState}>加载中...</div>
-        ) : error ? (
-          <div className={styles.emptyState} style={{ color: '#ef4444' }}>
-            加载失败: {error}
-          </div>
-        ) : visibleItems.length === 0 ? (
-          <div className={styles.emptyState}>
-            {searchQuery ? '无匹配结果' : '暂无相关项'}
-          </div>
-        ) : (
-          <div className={styles.cardList}>
-            {visibleItems.map((entry) => {
-              if (entry.type === 'skill') {
-                const skill = entry.item
-                const isToggling = togglingIds.has(skill.id)
-                return (
-                  <div
-                    key={skill.id}
-                    className={`${styles.itemCard} ${!skill.enabled ? styles.itemCardDisabled : ''}`}
-                    onClick={() => handleOpenFolder(skill.path)}
-                    title={`点击打开对应文件夹:\n${skill.path}`}
-                  >
-                    <div className={styles.itemInfo}>
-                      <div className={styles.itemTitleRow}>
-                        <span className={styles.itemName} title={skill.name}>
-                          {skill.name}
-                        </span>
-                        <span className={`${styles.itemBadge} ${styles.badgeSkill}`}>
-                          Skill
-                        </span>
-                        <span
-                          className={`${styles.itemBadge} ${
-                            skill.scope === 'project' ? styles.badgeProject : styles.badgeGlobal
-                          }`}
-                        >
-                          {skill.scope === 'project' ? '项目' : '全局'}
-                        </span>
-                      </div>
-                      {skill.description ? (
-                        <div className={styles.itemDesc} title={skill.description}>
-                          {skill.description}
-                        </div>
-                      ) : null}
-                    </div>
-                    <div className={styles.itemAction} onClick={(e) => e.stopPropagation()}>
-                      <Switch
-                        checked={skill.enabled}
-                        loading={isToggling}
-                        disabled={isToggling}
-                        ariaLabel={`切换技能 ${skill.name}`}
-                        onChange={() => handleToggleSkill(skill)}
-                      />
-                    </div>
-                  </div>
-                )
-              } else {
-                const mcp = entry.item
-                const isToggling = togglingIds.has(mcp.id)
-                return (
-                  <div
-                    key={mcp.id}
-                    className={`${styles.itemCard} ${!mcp.enabled ? styles.itemCardDisabled : ''}`}
-                    onClick={() => handleOpenFolder(mcp.configPath || undefined)}
-                    title={`点击打开配置文件所在目录:\n${mcp.configPath || '~/.dsh/cordis.patch.yml'}`}
-                  >
-                    <div className={styles.itemInfo}>
-                      <div className={styles.itemTitleRow}>
-                        <span className={styles.itemName} title={mcp.serverName}>
-                          {mcp.serverName}
-                        </span>
-                        <span className={`${styles.itemBadge} ${styles.badgeMcp}`}>
-                          MCP
-                        </span>
-                        <span
-                          className={`${styles.itemBadge} ${
-                            mcp.scope === 'project' || mcp.scope === 'profile' ? styles.badgeProject : styles.badgeGlobal
-                          }`}
-                        >
-                          {mcp.scope === 'project' ? '项目' : mcp.scope === 'profile' ? 'Profile' : '全局'}
-                        </span>
-                      </div>
-                      <div
-                        className={styles.itemDesc}
-                        title={
-                          (mcp.command ? `${mcp.command} ${(mcp.args || []).join(' ')}` : '') ||
-                          mcp.url ||
-                          mcp.transport
-                        }
-                      >
-                        {mcp.transport}
-                        {mcp.command ? ` · ${mcp.command} ${(mcp.args || []).join(' ')}` : ''}
-                        {mcp.url ? ` · ${mcp.url}` : ''}
-                      </div>
-                    </div>
-                    <div className={styles.itemAction} onClick={(e) => e.stopPropagation()}>
-                      <Switch
-                        checked={mcp.enabled}
-                        loading={isToggling}
-                        disabled={isToggling}
-                        ariaLabel={`切换 MCP ${mcp.serverName}`}
-                        onChange={() => handleToggleMcp(mcp)}
-                      />
-                    </div>
-                  </div>
-                )
-              }
-            })}
-          </div>
-        )}
+      <div className={styles.listContainer} ref={listRef} aria-busy={loading}>
+        {error && <div className={styles.emptyState} role="alert" style={{ color: '#ef4444' }}>加载失败: {error}</div>}
+        {!data && loading && <div className={styles.emptyState} role="status">加载中...</div>}
+        {data && visibleItems.length === 0 && <div className={styles.emptyState}>
+          {activeTab === 'builtin' && !data.modesAvailable ? '当前会话的工具管理不可用' : searchQuery ? '无匹配结果' : '暂无相关项'}
+        </div>}
+        <div className={styles.cardList}>
+          {visibleItems.map(row => {
+            const { item } = row
+            const name = row.type === 'mcp' ? row.item.serverName : item.name
+            const description = row.type === 'mcp' ? [row.item.transport, [row.item.command, ...(row.item.args ?? [])].filter(Boolean).join(' '), row.item.url].filter(Boolean).join(' · ') : row.item.description
+            const folder = row.type === 'skill' ? row.item.path : row.type === 'mcp' ? row.item.configPath : undefined
+            const scope = 'scope' in item ? { project: '项目', profile: 'Profile', global: '全局' }[item.scope] : ''
+            const typeBadge = { skill: styles.badgeSkill, mcp: styles.badgeMcp, builtin: styles.badgeBuiltin }[row.type]
+            return <div key={row.type + ':' + item.id}
+              className={`${styles.itemCard} ${item.enabled ? '' : styles.itemCardDisabled}`}
+              title={folder ? (row.type === 'skill' ? '点击打开对应文件夹:' : '点击打开配置文件所在目录:') + '\n' + folder : undefined}
+              onClick={folder ? () => void rpc.call('/mcp-skill-manager', 'open-folder', { path: folder }).catch((e: Error) => setError(e.message)) : undefined}>
+              <div className={styles.itemInfo}>
+                <div className={styles.itemTitleRow}>
+                  <span className={styles.itemName} title={name}>{name}</span>
+                  <span className={`${styles.itemBadge} ${typeBadge}`}>{row.type === 'skill' ? 'Skill' : tabs[row.type]}</span>
+                  {'scope' in item && <span className={`${styles.itemBadge} ${item.scope === 'global' ? styles.badgeGlobal : styles.badgeProject}`}>{scope}</span>}
+                </div>
+                {description && <div className={styles.itemDesc} title={description}>{description}</div>}
+              </div>
+              {row.type !== 'skill' && <div className={styles.modes} onClick={e => e.stopPropagation()} role="group" aria-label={name + ' 的工具模式'}>
+                {exposures.map(mode => {
+                  const selected = mode === (row.item.exposure ?? data?.defaultExposure ?? 'direct')
+                  const unsupported = row.type === 'builtin' && row.item.modes && !row.item.modes.includes(mode)
+                  return <button key={mode} type="button" aria-label={modeLabels[mode]}
+                    title={unsupported ? '此工具不支持该模式' : !data?.modesAvailable ? '当前会话的工具管理不可用' : modeLabels[mode]}
+                    aria-pressed={selected} disabled={loading || !data?.modesAvailable || unsupported}
+                    onClick={() => { if (!selected) setMode(row, mode) }}>
+                    <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d={modePaths[mode]} /></svg>
+                  </button>
+                })}
+              </div>}
+              <div className={styles.itemAction} onClick={e => e.stopPropagation()}>
+                <Switch checked={item.enabled} disabled={loading} ariaLabel={'启用 ' + name} onChange={() => toggle(row)} />
+              </div>
+            </div>
+          })}
+        </div>
       </div>
     </div>
   )

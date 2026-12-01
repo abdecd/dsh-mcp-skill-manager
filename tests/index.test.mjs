@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+import { after, before, test } from 'node:test'
 import childProcess from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
 import assert from 'node:assert'
@@ -7,6 +7,19 @@ import * as path from 'node:path'
 import * as os from 'node:os'
 import { parseDocument, isSeq, isMap } from 'yaml'
 import * as plugin from '../index.mjs'
+
+// List fixtures that only override DSH_HOME must not pick up the user's global MCPs.
+const originalAgentsHome = process.env.DSH_AGENTS_HOME
+let isolatedAgentsHome
+before(() => {
+  isolatedAgentsHome = fs.mkdtempSync(path.join(os.tmpdir(), 'manager-test-agents-'))
+  process.env.DSH_AGENTS_HOME = isolatedAgentsHome
+})
+after(() => {
+  if (originalAgentsHome === undefined) delete process.env.DSH_AGENTS_HOME
+  else process.env.DSH_AGENTS_HOME = originalAgentsHome
+  fs.rmSync(isolatedAgentsHome, { recursive: true, force: true })
+})
 
 test('plugin exports Cordis contract', () => {
   assert.strictEqual(plugin.name, 'mcp-skill-manager')
@@ -206,6 +219,7 @@ test('rpc handler list endpoint returns enabled skills and MCPs ahead of disable
     process.env.DSH_HOME = dshHome
     process.env.DSH_AGENTS_HOME = agentsHome
 
+    fs.mkdirSync(path.join(projectRoot, '.git'), { recursive: true })
     // Project skills: one disabled in .dsh, one enabled in .agents
     fs.mkdirSync(path.join(projectRoot, '.dsh', 'skills-disable', 'proj-disabled-1'), { recursive: true })
     fs.writeFileSync(path.join(projectRoot, '.dsh', 'skills-disable', 'proj-disabled-1', 'SKILL.md'), '# D1', 'utf8')
@@ -1283,4 +1297,31 @@ test('global MCP: turning off a global MCP immediately disposes its running fibe
     else process.env.DSH_HOME = previousDshHome
     fs.rmSync(tmpRoot, { recursive: true, force: true })
   }
+})
+
+test('MCP mode can change while disabled in JSON and YAML without changing the switch or other fields', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'manager-mcp-modes-'))
+  try {
+    const jsonPath = path.join(root, 'mcp.json')
+    const yamlPath = path.join(root, 'cordis.patch.yml')
+    fs.writeFileSync(jsonPath, JSON.stringify({ mcpServers: { probe: { command: 'fixture', disabled: true } } }))
+    fs.writeFileSync(yamlPath, '# keep this comment\n- insert:\n    - id: mcp-probe\n      name: "@deepseek-ai/dsh-mcp-client"\n      disabled: true\n      config:\n        serverName: probe\n        command: fixture\n')
+    const allowed = { projectRoot: root, projectConfigPaths: [jsonPath], globalPatchPath: yamlPath }
+    for (const [scope, configPath, read, id] of [
+      ['project', jsonPath, plugin.readMcpsFromJsonFile, 'project:probe'],
+      ['global', yamlPath, plugin.readMcpsFromFile, 'global:mcp-probe'],
+    ]) {
+      const payload = { id, scope, configPath, serverName: 'probe' }
+      await plugin.toggleMcp(allowed, { ...payload, exposure: 'deferred' })
+      let [record] = await read(configPath, scope)
+      assert.equal(record.exposure, 'deferred')
+      assert.equal(record.enabled, false)
+      await plugin.toggleMcp(allowed, { ...payload, enabled: true })
+      ;[record] = await read(configPath, scope)
+      assert.equal(record.exposure, 'deferred')
+      assert.equal(record.enabled, true)
+      assert.equal(record.command, 'fixture')
+    }
+    assert.match(fs.readFileSync(yamlPath, 'utf8'), /# keep this comment/)
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })

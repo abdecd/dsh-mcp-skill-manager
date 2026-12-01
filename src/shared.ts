@@ -28,6 +28,7 @@ export interface McpItem {
   serverName: string
   name: string
   transport: string
+  exposure?: Exposure | undefined
   command?: string | undefined
   args?: string[] | undefined
   url?: string | undefined
@@ -41,6 +42,9 @@ export interface ManagerData {
   projectSkills: SkillItem[]
   globalSkills: SkillItem[]
   projectMcps: McpItem[]
+  builtinTools: BuiltinItem[]
+  modesAvailable: boolean
+  defaultExposure: Exposure
   globalMcps: McpItem[]
 }
 
@@ -84,4 +88,19 @@ export function sortByEnabled<T extends { enabled: boolean }>(items: T[]): T[] {
     }
   }
   return [...enabled, ...disabled]
+}
+
+export const exposures = ['direct', 'deferred', 'codemode'] as const
+export type Exposure = typeof exposures[number]
+export function isExposure(value: unknown): value is Exposure {
+  return exposures.some(mode => mode === value)
+}
+
+export interface BuiltinItem {
+  id: string
+  name: string
+  description: string
+  enabled: boolean
+  exposure: Exposure
+  modes?: readonly Exposure[]
 }
