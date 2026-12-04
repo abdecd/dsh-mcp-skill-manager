@@ -36,10 +36,19 @@ export async function readSettings(file: string): Promise<ToolSettings> {
   return settings
 }
 
-export async function updateSetting(file: string, name: string, change: ToolSetting): Promise<void> {
+export function modeEntry(exposure?: Exposure): string | undefined {
+  if (exposure === 'deferred') return 'tool_search'
+  if (exposure === 'codemode') return 'run_code'
+}
+
+export async function updateSetting(file: string, name: string, change: ToolSetting, activateFor?: Exposure): Promise<void> {
   const doc = await readDocument(file)
   const tools = doc.tools ?? {}
   doc.tools = { ...tools, [name]: { ...(Object.hasOwn(tools, name) ? tools[name] : {}), ...change } }
+  const entry = modeEntry(activateFor)
+  if (entry && doc.tools[entry]?.disabled === true) {
+    doc.tools[entry] = { ...doc.tools[entry], disabled: false }
+  }
   await fs.mkdir(path.dirname(file), { recursive: true })
   const tmp = file + '.' + randomUUID() + '.tmp'
   try {

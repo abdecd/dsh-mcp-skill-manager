@@ -239,6 +239,7 @@ export function McpSkillPopover({
             ? `${portalPosition.bottom}px`
             : 'auto',
         right: 'auto',
+        height: portalPosition ? `${portalPosition.maxHeight}px` : undefined,
         minHeight: portalPosition ? `${portalPosition.minHeight}px` : undefined,
         maxHeight: portalPosition ? `${portalPosition.maxHeight}px` : undefined,
         visibility: portalPosition ? 'visible' : 'hidden',

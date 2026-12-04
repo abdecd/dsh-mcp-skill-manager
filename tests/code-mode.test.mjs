@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { apply } from '../index.mjs'
 import { loadModeRuntime } from '../src/code-mode.ts'
 import { readSettings, updateSetting } from '../src/tool-settings.ts'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -58,8 +59,61 @@ async function harness() {
   const toolSet = { view: scope => scope === agent ? defs : new Map() }
   const names = () => registry.current.describe([...defs.values()]).schemas.map(d => d.name)
   const call = (name, args = {}, set = toolSet) => registry.current.execute({ name, args, agent, toolSet: set })
-  return { controls, defs, policy, names, call, agent, toolSet, contexts }
+  return { controls, defs, policy, names, call, agent, toolSet, contexts, services }
 }
+
+test('manager enables the required entry on mode selection and on re-enabling a tool', async () => {
+  const { agent, services, controls, names } = await harness()
+  controls.detach()
+  const root = await mkdtemp(join(tmpdir(), 'manager-auto-entry-'))
+  try {
+    const file = join(root, '.agents', 'tools.json')
+    await updateSetting(file, 'read', { exposure: 'deferred' })
+    await updateSetting(file, 'tool_search', { disabled: true })
+    const patch = join(root, 'profile.yml')
+    await writeFile(patch, '- insert:\n    - id: demo\n      name: "@deepseek-ai/dsh-mcp-client"\n      disabled: true\n      config: { serverName: demo, command: node }\n')
+    agent.session = { id: 'fixture', header: { cwd: root } }
+    let handler, attached
+    Object.assign(services, {
+      agents: { list: () => [agent] }, profileContext: { home: root, patchPath: patch },
+      connection: { rpc: { handle: (_, callback) => { handler = callback } } },
+    })
+    const ctx = { ...agent.ctx, on() {}, effect() {}, inject(_, callback) { attached = callback(ctx) } }
+    await apply(ctx)
+    await attached
+    assert.ok(names().includes('tool_search'))
+    assert.equal((await readSettings(file)).get('tool_search').disabled, false)
+    const rpc = async (endpoint, payload) => {
+      const res = await handler(endpoint, { ...payload, sessionId: 'fixture' })
+      assert.equal(res.ok, true, JSON.stringify(res.error))
+      return res.value
+    }
+    const toggle = (id, enabled) => rpc('toggle-builtin', { kind: 'builtin', id, enabled })
+    const setMode = (id, exposure) => rpc('set-mode', { kind: 'builtin', id, exposure })
+    for (const [mode, entry] of [['deferred', 'tool_search'], ['codemode', 'run_code']]) {
+      await toggle(entry, false)
+      await setMode('read', mode)
+      assert.ok(names().includes(entry))
+      assert.equal((await readSettings(file)).get(entry).disabled, false)
+      await toggle('read', false)
+      await toggle(entry, false)
+      await setMode('read', mode)
+      assert.equal((await readSettings(file)).get(entry).disabled, true)
+      await toggle('read', true)
+      assert.ok(names().includes(entry))
+    }
+    const mcp = (await rpc('list', {})).globalMcps.find(item => item.serverName === 'demo')
+    await toggle('tool_search', false)
+    await rpc('set-mode', { ...mcp, kind: 'mcp', exposure: 'deferred' })
+    assert.equal((await readSettings(file)).get('tool_search').disabled, true)
+    await rpc('toggle-mcp', { ...mcp, enabled: true })
+    assert.ok(names().includes('tool_search'))
+    await toggle('run_code', false)
+    await rpc('set-mode', { ...mcp, kind: 'mcp', exposure: 'codemode' })
+    assert.ok(names().includes('run_code'))
+    assert.equal((await readSettings(file)).get('run_code').disabled, false)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
 
 test('deferred directory lists only admitted names and survives request context refresh', async () => {
   const { agent, call, contexts, controls, defs, names, policy, toolSet } = await harness()

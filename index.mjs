@@ -364,7 +364,11 @@ async function readSettings(file) {
 	}
 	return settings;
 }
-async function updateSetting(file, name, change) {
+function modeEntry(exposure) {
+	if (exposure === "deferred") return "tool_search";
+	if (exposure === "codemode") return "run_code";
+}
+async function updateSetting(file, name, change, activateFor) {
 	const doc = await readDocument(file);
 	const tools = doc.tools ?? {};
 	doc.tools = {
@@ -373,6 +377,11 @@ async function updateSetting(file, name, change) {
 			...Object.hasOwn(tools, name) ? tools[name] : {},
 			...change
 		}
+	};
+	const entry = modeEntry(activateFor);
+	if (entry && doc.tools[entry]?.disabled === true) doc.tools[entry] = {
+		...doc.tools[entry],
+		disabled: false
 	};
 	await promises.mkdir(path.dirname(file), { recursive: true });
 	const tmp = file + "." + randomUUID() + ".tmp";
@@ -7338,6 +7347,10 @@ async function toggleYamlMcp(candidatePath, payload, rawId) {
 }
 /** Toggle an MCP's disabled property in allowed files (JSON or YAML) */
 async function toggleMcp(allowedPaths, payload) {
+	await changeMcp(allowedPaths, payload);
+	return true;
+}
+async function changeMcp(allowedPaths, payload) {
 	const { profilePatchPath, globalPatchPath, globalAgentsMcpPath, projectConfigPaths, projectRoot, workspaceRoots } = allowedPaths;
 	let targetPath;
 	if (payload.configPath) {
@@ -7371,8 +7384,8 @@ async function toggleMcp(allowedPaths, payload) {
 	const rawId = payload.id ? payload.id.replace(/^(project|profile|global):/, "") : "";
 	for (const candidatePath of candidatePaths) try {
 		if (candidatePath.endsWith(".json")) {
-			if (await toggleJsonMcp(candidatePath, payload)) return true;
-		} else if (await toggleYamlMcp(candidatePath, payload, rawId)) return true;
+			if (await toggleJsonMcp(candidatePath, payload)) return candidatePath;
+		} else if (await toggleYamlMcp(candidatePath, payload, rawId)) return candidatePath;
 	} catch (err) {
 		if (err?.code !== "ENOENT") throw err;
 	}
@@ -7659,15 +7672,37 @@ async function apply(ctx, config = {}) {
 			globalMcps()
 		]);
 		const prefixes = /* @__PURE__ */ new Map();
+		const enabledServerModes = /* @__PURE__ */ new Set();
 		for (const mcp of [...project, ...global]) {
 			const prefix = "mcp__" + (mcp.scope === "project" ? toScopedServerName(mcp.serverName, root) : mcp.serverName).replace(/[^A-Za-z0-9_-]/g, "_") + "__";
-			if (mcp.exposure && !prefixes.has(prefix)) prefixes.set(prefix, mcp.exposure);
+			if (mcp.exposure && !prefixes.has(prefix)) {
+				prefixes.set(prefix, mcp.exposure);
+				if (mcp.enabled) enabledServerModes.add(mcp.exposure);
+			}
 		}
 		return {
 			settings,
+			enabledServerModes,
 			servers: new Map([...prefixes].sort(([a], [b]) => b.length - a.length))
 		};
 	};
+	async function enableModeEntry(root, settings, mode) {
+		const entry = modeEntry(mode);
+		if (!entry) return;
+		const setting = settings.get(entry);
+		if (!setting?.disabled) return;
+		await updateSetting(settingsFile(root), entry, { disabled: false });
+		setting.disabled = false;
+	}
+	async function refreshModes(root, enabledMcp) {
+		const groups = Map.groupBy(activeModes.values(), (entry) => entry.root);
+		for (const [project, sessions] of groups) {
+			if (root !== void 0 && project !== root) continue;
+			const policy = await readPolicy(project);
+			if (enabledMcp) for (const { modes } of sessions) await enableModeEntry(project, policy.settings, enabledMcp.exposure ?? modes.defaultExposure());
+			for (const { modes } of sessions) modes.update(policy);
+		}
+	}
 	let pending = Promise.resolve();
 	function serialize(operation) {
 		const task = pending.then(operation);
@@ -7691,11 +7726,17 @@ async function apply(ctx, config = {}) {
 			const policy = await readPolicy(root);
 			if (closed) return;
 			const modes = attach(agent, policy);
-			if (modes) activeModes.set(agent.session.id, {
-				agent,
-				modes,
-				root
-			});
+			if (modes) {
+				activeModes.set(agent.session.id, {
+					agent,
+					modes,
+					root
+				});
+				const required = new Set(policy.enabledServerModes);
+				for (const item of modes.builtins()) if (item.enabled && policy.settings.get(item.id)?.exposure) required.add(item.exposure);
+				for (const mode of required) await enableModeEntry(root, policy.settings, mode);
+				for (const entry of activeModes.values()) if (entry.root === root) entry.modes.update(policy);
+			}
 		}).catch((error) => console.warn("[dsh-mcp-skill-manager] Tool modes unavailable:", error));
 		scope.effect(() => () => {
 			closed = true;
@@ -7766,7 +7807,11 @@ async function apply(ctx, config = {}) {
 					if (kind === "builtin") {
 						const item = active.modes.builtins().find((item) => item.id === id);
 						if (!item || endpoint === "set-mode" && item.modes && !item.modes.includes(exposure)) throw new Error("该工具不支持此设置");
-						await updateSetting(settingsFile(active.root), id, endpoint === "set-mode" ? { exposure } : { disabled: !enabled });
+						const setMode = endpoint === "set-mode";
+						const nextEnabled = setMode ? item.enabled : enabled;
+						const nextMode = setMode ? exposure : item.exposure;
+						await updateSetting(settingsFile(active.root), id, setMode ? { exposure } : { disabled: !enabled }, nextEnabled ? nextMode : void 0);
+						await refreshModes(active.root);
 					} else if (kind === "mcp" && endpoint === "set-mode") {
 						const target = (payload.scope === "project" && active.root ? await readProjectMcps(active.root) : await globalMcps()).find((m) => m.id === id && m.scope === payload.scope && m.configPath === payload.configPath);
 						if (!target) throw new Error("当前会话中找不到该 MCP 服务");
@@ -7774,8 +7819,8 @@ async function apply(ctx, config = {}) {
 							...target,
 							exposure
 						});
+						await refreshModes(target.scope === "project" ? active.root : void 0, target.enabled ? { exposure } : void 0);
 					} else throw new Error("不支持的扩展类型");
-					for (const entry of activeModes.values()) if (entry.root === active.root || kind === "mcp" && payload.scope !== "project") entry.modes.update(await readPolicy(entry.root));
 				});
 				return {
 					ok: true,
@@ -7832,13 +7877,21 @@ async function apply(ctx, config = {}) {
 			};
 			if (endpoint === "toggle-mcp") {
 				const { id, serverName, enabled, scope, configPath } = payload;
-				await serialize(() => toggleMcp(allowedPaths, {
-					id,
-					serverName,
-					enabled,
-					scope,
-					configPath
-				}));
+				await serialize(async () => {
+					const file = await changeMcp(allowedPaths, {
+						id,
+						serverName,
+						enabled,
+						scope,
+						configPath
+					});
+					if (!enabled || !activeModes.size) return;
+					const shared = file === allowedPaths.profilePatchPath || file === allowedPaths.globalPatchPath || file === allowedPaths.globalAgentsMcpPath;
+					const items = await (file.endsWith(".json") ? readMcpsFromJsonFile : readMcpsFromFile)(file, shared ? "global" : "project");
+					const rawId = id?.replace(/^(project|profile|global):/, "");
+					const target = items.find((item) => item.serverName === serverName || item.id.slice(item.scope.length + 1) === rawId);
+					if (target?.enabled) await refreshModes(shared ? void 0 : projectRoot ?? "", target);
+				});
 				const rawId = payload.id ? payload.id.replace(/^(project|profile|global):/, "") : "";
 				const targetServerName = payload.serverName || rawId;
 				if ((payload.scope || (payload.configPath && allowedPaths.projectConfigPaths?.includes(path.resolve(payload.configPath)) ? "project" : void 0)) === "project" && projectRoot) await mcpRuntime.syncProject(projectRoot);
