@@ -22,6 +22,8 @@ DeepSeek Harness (DSH) Web 插件：在输入框右侧（模型选择器左侧�
 
 ## 扩展管理与工具模式
 
+> DSH 0.3.0-rc.1：支持 Native 和 PTC 预设的混合模式。插件使用宿主的工具执行和审批流程，通过内部 `selectBaseRoot` 读取继承的工具注册表。如果宿主不提供该接口，或预设使用自定义注册表，则保留宿主原有行为，不接管模式。
+
 点击输入框右侧的 **扩展管理**。和 `game-hub` 一样，「全部」汇总 Skills 和 MCP，「内置工具」单独列出当前会话注册的 DSH 工具。搜索会过滤各页的条目及计数。项目、Profile 和全局资源通过行内标签区分。
 
 Skills 行保留启停开关，点击名称可以打开目录。MCP 服务与内置工具行在开关左侧提供三个模式按钮。选中的按钮高亮，鼠标悬停可查看名称。MCP 的设置应用于该服务的全部工具。
@@ -50,7 +52,7 @@ MCP 模式保存在服务原配置的 `exposure` 字段中，取值为 `direct`�
 
 ```ts
 const { tools: matches } = await tools.mcp_catalog({ query: "weather" })
-return matches.length ? (await tools.mcp_catalog({ name: matches[0].name })).tools[0] : null
+if (matches.length) inspect(await tools.mcp_catalog({ name: matches[0].name }))
 ```
 
 在插件的 Web Profile 配置中设置 `codeMode: false` 会停用扩展的模式管理，交回 DSH 预设处理工具调用。

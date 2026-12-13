@@ -19,7 +19,7 @@ export interface McpSkillPopoverProps {
   sessionId?: string | undefined
   onClose: () => void
   /** The trigger to anchor to when the menu is rendered in a portal. */
-  anchorRef?: RefObject<HTMLElement>
+  anchorRef?: RefObject<HTMLElement | null>
   /** The menu root, used by the owner to keep portal clicks inside the popover. */
   popoverRef?: MutableRefObject<HTMLDivElement | null>
   /** Use viewport-fixed positioning to escape overflowing composer ancestors. */

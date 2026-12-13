@@ -989,7 +989,7 @@ export async function apply(ctx: Context, config: { codeMode?: boolean } = {}): 
         activeModes.get(agent.session.id)?.modes.detach()
         activeModes.delete(agent.session.id)
       }))
-      await Promise.all(scope.get('agents').list().map(attachAgent))
+      await Promise.all((scope.get('agents')?.list() ?? []).map(attachAgent))
     })
   }
   const mcpRuntime = new ProjectMcpRuntime(ctx, readProjectMcps)

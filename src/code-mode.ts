@@ -1,3 +1,4 @@
+import { loadRegistryModes } from './registry-modes.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { exposures, type BuiltinItem, type Exposure } from './shared.ts'
 import type { ToolSettings } from './tool-settings.ts'
@@ -35,13 +36,13 @@ const catalogName = 'mcp_catalog'
 const searchName = 'tool_search'
 const scriptName = 'run_code'
 const pageSize = 16
-function allowedModes(name: string): readonly Exposure[] {
+export function allowedModes(name: string): readonly Exposure[] {
   if (name === searchName || name === scriptName || name === 'skill') return ['direct']
   if (name === 'read_image' || name === 'read_video') return ['direct', 'deferred']
   return exposures
 }
 
-function discoveryTool(name: string, description: string, execute: (args: unknown, exec: Execution) => Promise<unknown>) {
+export function discoveryTool(name: string, description: string, execute: (args: unknown, exec: Execution) => Promise<unknown>) {
   return {
     name, description,
     parameters: {
@@ -70,7 +71,7 @@ function discoveryTool(name: string, description: string, execute: (args: unknow
   }
 }
 
-function discover(args: unknown, entries: Definition[], includeSchemas: boolean) {
+export function discover(args: unknown, entries: Definition[], includeSchemas: boolean) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Expected a tool query')
   const { name: rawName, query = '', offset = 0 } = args as Record<string, unknown>
   if (rawName !== undefined && typeof rawName !== 'string') throw new Error('Expected a tool name')
@@ -101,6 +102,20 @@ interface Executor {
   describe(defs: Definition[]): any
   execute(input: any): Promise<any>
 }
+interface LegacyRegistry {
+  selectExecutor(parent: object): Executor
+  setExecutor(executor: Executor): void
+  definitions(agent: Agent): Definition[]
+  executable(name: string, agent: Agent): Definition | undefined
+  setRoot?: unknown
+  getAll?: unknown
+  selectBaseRoot?: unknown
+}
+interface LegacyPrompt {
+  getSectionOrder(name: string): number
+  getContextOrder(name: string): number
+  context(entry: {name: string; order: number; required: boolean; interpolate: boolean; text: (args: { scope?: Agent; toolSet?: StepSet; signal?: AbortSignal }) => string}): () => void
+}
 interface Shell { current?: Executor }
 function bindExecutor(agent: Agent, inherited: () => Executor, executor: Executor) {
   const owner = agent as Agent & { [shellKey]?: Shell }
@@ -109,11 +124,11 @@ function bindExecutor(agent: Agent, inherited: () => Executor, executor: Executo
     shell = {}
     const slot = shell
     const active = () => slot.current ?? inherited()
-    const prompt = agent.ctx.get('systemPrompt')
-    agent.ctx.get('tools').setExecutor({
+    const prompt = agent.ctx.get('systemPrompt') as unknown as LegacyPrompt
+    ;(agent.ctx.get('tools') as unknown as LegacyRegistry).setExecutor({
       describe: (defs: Definition[]) => active().describe(defs),
       execute: (input: any) => active().execute(input),
-      sections: [['tools:ptc-only', 'PTC_ONLY'], ['tools:sdk', 'TOOLS_SDK']].map(([name, order]) => ({
+      sections: ([['tools:ptc-only', 'PTC_ONLY'], ['tools:sdk', 'TOOLS_SDK']] as const).map(([name, order]) => ({
         name, order: prompt.getSectionOrder(order), interpolate: false,
         text: (defs: Definition[]) => {
           const section = active().sections?.find(item => item.name === name)
@@ -129,9 +144,15 @@ function bindExecutor(agent: Agent, inherited: () => Executor, executor: Executo
 
 /** Compose the host's guarded Native pipeline and PTC transport around one Agent's admitted tools. */
 export async function loadModeRuntime(ctx: Context) {
-  const registry = ctx.get('tools')
+  const registry = ctx.get('tools') as unknown as LegacyRegistry
+  if (typeof registry?.setRoot === 'function' && typeof registry.getAll === 'function') {
+    // rc.1 has no public parent-root accessor. Never replace an unknown preset.
+    if (typeof registry.selectBaseRoot !== 'function') return
+    return loadRegistryModes(ctx, { discover, discoveryTool, allowedModes })
+  }
+  if (typeof registry?.selectExecutor !== 'function') return
   const loader = ctx.get('loader')
-  if (typeof registry?.selectExecutor !== 'function' || typeof loader?.import !== 'function') return
+  if (typeof loader?.import !== 'function') return
   const [ptcModule, nativeModule, pipelineModule, scopeModule] = await Promise.all([
     loader.import('@deepseek-ai/dsh-tool-executor-ptc'), loader.import('@deepseek-ai/dsh-tool-executor-native'),
     loader.import('@deepseek-ai/dsh-tools/pipeline'), loader.import('@deepseek-ai/dsh-scope'),
@@ -246,7 +267,7 @@ export async function loadModeRuntime(ctx: Context) {
       describe: defs => active().describe(defs),
       execute: input => active().execute(input),
     })
-    const prompt = agent.ctx.get('systemPrompt')
+    const prompt = agent.ctx.get('systemPrompt') as unknown as LegacyPrompt
     function registerToolContext(name: string, order: number, render: (defs: Definition[]) => string) {
       // DSH refreshes the context with the same signal but without the admitted tool set.
       const snapshots = new WeakMap<AbortSignal, string>()
