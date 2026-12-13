@@ -211,6 +211,11 @@ export function McpSkillPopover({
   const category = (row: ListItem, tab: Tab) => tab === 'all' ? row.type !== 'builtin' : row.type === tab
   const visibleItems = entries.filter(row => category(row, activeTab))
 
+  function tabCount(tab: Tab) {
+    const items = tab === activeTab ? visibleItems : entries.filter(row => category(row, tab))
+    return `${items.filter(row => row.enabled).length}/${items.length}`
+  }
+
   function toggle(row: ListItem) {
     const enabled = !row.item.enabled
     if (row.type === 'skill') {
@@ -313,7 +318,7 @@ export function McpSkillPopover({
             aria-pressed={tab === activeTab}
             className={`${styles.tabBtn} ${tab === activeTab ? styles.tabBtnActive : ''}`}
             onClick={() => setActiveTab(tab)}>
-            {tabs[tab]} ({entries.filter(row => category(row, tab)).length})
+            {tabs[tab]} ({tabCount(tab)})
           </button>)}
         </div>
       </div>
