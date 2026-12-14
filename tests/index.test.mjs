@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import { after, before, test } from 'node:test'
 import childProcess from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
@@ -126,7 +127,11 @@ test('does not duplicate project skills when project and global parents match', 
 
 // Keep exercising the RPC and path resolution without launching desktop apps.
 function mockFolderLauncher(t) {
-  const spawn = t.mock.method(childProcess, 'spawn', () => ({ unref() {} }))
+  const spawn = t.mock.method(childProcess, 'spawn', () => {
+    const child = Object.assign(new EventEmitter(), { unref() {} })
+    queueMicrotask(() => child.emit('spawn'))
+    return child
+  })
   syncBuiltinESMExports()
   t.after(() => {
     spawn.mock.restore()
@@ -164,6 +169,16 @@ test('rpc handler supports open-folder endpoint', async (t) => {
   assert.strictEqual(spawn.mock.callCount(), 0)
 
   const tmpDir = path.resolve(os.tmpdir())
+  spawn.mock.mockImplementationOnce(() => {
+    const child = new EventEmitter()
+    queueMicrotask(() => child.emit('error', new Error('launcher unavailable')))
+    return child
+  })
+  const failed = await rpcHandler('open-folder', { path: tmpDir })
+  assert.strictEqual(failed.ok, false)
+  assert.strictEqual(failed.error.message, 'launcher unavailable')
+  spawn.mock.resetCalls()
+
   const goodRes = await rpcHandler('open-folder', { path: tmpDir })
   assert.strictEqual(goodRes.ok, true)
   assert.strictEqual(goodRes.value.opened, true)
@@ -1324,4 +1339,42 @@ test('MCP mode can change while disabled in JSON and YAML without changing the s
     }
     assert.match(fs.readFileSync(yamlPath, 'utf8'), /# keep this comment/)
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test('linked skills scan and toggle without moving the source', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'linked-skills-'))
+  const previous = process.env.DSH_HOME
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+  process.env.DSH_HOME = home
+  const dir = path.join(home, 'skills')
+  const source = path.join(dir, '.system')
+  fs.mkdirSync(source, { recursive: true })
+  const md = path.join(source, 'SKILL.md')
+  fs.writeFileSync(md, '---\nname: linked\n---\n')
+  fs.symlinkSync('.system', path.join(dir, 'bundle'), 'dir')
+  fs.symlinkSync(md, path.join(dir, 'flat.md'))
+  fs.symlinkSync('missing', path.join(dir, 'broken.md'))
+  fs.symlinkSync('loop', path.join(dir, 'loop'), 'dir')
+  let rpc
+  plugin.apply({ get: name => name === 'connection' ? {
+    rpc: { handle(channel, handler) { if (channel === '/mcp-skill-manager') rpc = handler } },
+  } : undefined })
+  const list = async () => (await rpc('list', { sessionId: 'links' })).value.globalSkills
+  const items = await list()
+  assert.deepStrictEqual(items.map(i => i.filename).sort(), ['bundle', 'flat.md'])
+  for (const item of items) {
+    assert.strictEqual(item.name, 'linked')
+    const target = fs.realpathSync(item.path)
+    for (const enabled of [false, true]) {
+      const current = (await list()).find(i => i.filename === item.filename)
+      const result = await rpc('toggle-skill', { ...current, enabled })
+      assert.ok(result.ok, result.error)
+      assert.ok(fs.lstatSync(result.value.newPath).isSymbolicLink())
+      assert.strictEqual(fs.realpathSync(result.value.newPath), target)
+    }
+  }
 })

@@ -73,7 +73,13 @@ async function scanDirectory(
     for (const entry of entries) {
       if (entry.name === '.system' || entry.name === 'skills-disable' || entry.name === 'skill-disable' || entry.name === '.git') continue
 
-      if (entry.isDirectory()) {
+      // Follow links for classification only; keep the entry path for toggling.
+      const kind = entry.isSymbolicLink()
+        ? await fs.promises.stat(path.join(dirPath, entry.name)).catch(() => null)
+        : entry
+      if (!kind) continue
+
+      if (kind.isDirectory()) {
         const skillMdPath = path.join(dirPath, entry.name, 'SKILL.md')
         let name = entry.name
         let description = ''
@@ -102,7 +108,7 @@ async function scanDirectory(
           filename: entry.name,
           isBundle: true,
         })
-      } else if (entry.isFile() && entry.name.endsWith('.md')) {
+      } else if (kind.isFile() && entry.name.endsWith('.md')) {
         const filePath = path.join(dirPath, entry.name)
         let name = entry.name.slice(0, -3)
         let description = ''
@@ -578,7 +584,7 @@ async function changeMcp(
 }
 
 /** Open a target file or folder in the host OS default file manager */
-async function openNativeFolder(targetPath: string): Promise<boolean> {
+async function openNativeFolder(targetPath: string): Promise<void> {
   let folderToOpen = path.resolve(targetPath)
   try {
     const st = await fs.promises.stat(folderToOpen)
@@ -589,17 +595,17 @@ async function openNativeFolder(targetPath: string): Promise<boolean> {
     folderToOpen = path.dirname(folderToOpen)
   }
 
-  const platform = process.platform
-  if (platform === 'darwin') {
-    spawn('open', [folderToOpen], { detached: true, stdio: 'ignore' }).unref()
-    return true
-  }
-  if (platform === 'win32') {
-    spawn('explorer.exe', [folderToOpen], { detached: true, stdio: 'ignore' }).unref()
-    return true
-  }
-  spawn('xdg-open', [folderToOpen], { detached: true, stdio: 'ignore' }).unref()
-  return true
+  const program = process.platform === 'darwin' ? 'open'
+    : process.platform === 'win32' ? 'explorer.exe' : 'xdg-open'
+  // Missing launchers report an asynchronous error, not a synchronous throw.
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(program, [folderToOpen], { detached: true, stdio: 'ignore' })
+    child.once('error', reject)
+    child.once('spawn', () => {
+      child.unref()
+      resolve()
+    })
+  })
 }
 
 /** Move a skill between skills and skills-disable */
@@ -609,15 +615,34 @@ async function toggleSkill(payload: ToggleSkillPayload): Promise<{ newPath: stri
   await fs.promises.mkdir(targetDir, { recursive: true })
   const targetPath = path.join(targetDir, payload.filename)
 
+  const isLink = (await fs.promises.lstat(payload.path)).isSymbolicLink()
+  const link = isLink ? await fs.promises.readlink(payload.path) : undefined
   try {
+    // A relative link can resolve differently after moving to another directory.
+    if (link !== undefined && !path.isAbsolute(link)) {
+      const sourceDir = await fs.promises.realpath(path.dirname(payload.path))
+      const destDir = await fs.promises.realpath(targetDir)
+      if (path.resolve(sourceDir, link) !== path.resolve(destDir, link)) {
+        const relative = path.relative(destDir, path.resolve(sourceDir, link)) || '.'
+        await moveLink(relative)
+        return { newPath: targetPath, enabled: payload.enabled }
+      }
+    }
     await fs.promises.rename(payload.path, targetPath)
   } catch (err: any) {
-    if (err?.code === 'EXDEV') {
+    if (err?.code !== 'EXDEV') throw err
+    if (link !== undefined) {
+      await moveLink(link)
+    } else {
       await fs.promises.cp(payload.path, targetPath, { recursive: true })
       await fs.promises.rm(payload.path, { recursive: true, force: true })
-    } else {
-      throw err
     }
+  }
+
+  async function moveLink(target: string) {
+    const type = (await fs.promises.stat(payload.path)).isDirectory() ? 'dir' : 'file'
+    await fs.promises.symlink(target, targetPath, type)
+    await fs.promises.unlink(payload.path)
   }
 
   return { newPath: targetPath, enabled: payload.enabled }
