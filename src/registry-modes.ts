@@ -1,3 +1,4 @@
+import { codeUsage, codemodeDirectory, directory, searchUsage, stepContext } from './tool-context.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolRegistry, ToolStep } from '@deepseek-ai/dsh-tools'
 import type { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc'
@@ -59,7 +60,7 @@ export async function loadRegistryModes(ctx: Context, helpers: Helpers) {
     const eligible = (defs: readonly ToolDefinition[], target: Exposure) => defs.filter(d => enabled(d.name) && mode(d.name) === target)
     const available = (defs: readonly ToolDefinition[]) => enabled(scriptName) &&
       (policy.settings.get(scriptName)?.disabled === false || defaultExposure() === 'codemode' || eligible(defs, 'codemode').length > 0)
-    const search = discoveryTool(searchName, 'Search deferred tools by query or exact name. Matches are callable from the next step.', async (args, exec) => {
+    const search = discoveryTool(searchName, searchUsage, async (args, exec) => {
       if (exec.agent !== agent) throw new Error('Wrong tool scope')
       const deferred = eligible(definitions(), 'deferred')
       const result = discover(args, deferred, true)
@@ -69,7 +70,14 @@ export async function loadRegistryModes(ctx: Context, helpers: Helpers) {
     // Release program listeners and pending calls on plugin reload, while
     // retaining only the forwarding root for the lifetime of this Agent.
     const lifetime = scope.createScope(agent.ctx, agent)
-    const program = new ptc.PtcToolRegistry(lifetime.ctx, { name: scriptName, host: 'bound' })
+    const format = agent.ctx.get('ptcRuntime')?.programFormat ?? 'function-body'
+    const code = format === 'function-body' ? 'the body of an async TypeScript function' : 'a TypeScript program'
+    // The host appends its own execution instructions, working directory and
+    // sandbox guidance to this capability description.
+    const program = new ptc.PtcToolRegistry(lifetime.ctx, {
+      name: scriptName, host: 'bound',
+      description: `Execute ${code}. Provide code and a short description. ${codeUsage}`,
+    })
     const catalog = discoveryTool(catalogName, 'Inspect Code Mode bindings by query or exact name.', async (args, exec) => {
       if (exec.agent !== agent) throw new Error('Wrong tool scope')
       const step = (exec as { toolStep?: ToolStep }).toolStep
@@ -106,34 +114,28 @@ export async function loadRegistryModes(ctx: Context, helpers: Helpers) {
       owner[slotKey] = slot
     }
     const slot = owner[slotKey]
-    const remove = prompt.section({
-      name: 'mcp-skill-manager:modes', order: prompt.getSectionOrder('TOOLS_SDK'), interpolate: false,
-      text: ({ toolStep }: { toolStep?: ToolStep }) => {
-        if (!toolStep || toolStep.agent !== agent || slot.current !== view) return ''
-        const parts: string[] = []
-        if (toolStep.declarations.some(d => d === search || d.origin === search)) {
-          const names = eligible(definitions(), 'deferred').map(d => d.name).sort()
-          parts.push(['<available-deferred-tools>', ...names, '</available-deferred-tools>'].join('\n'))
-        }
-        if (program.declaredBy(toolStep)) {
-          // Pin the exact definitions for this step before the model responds.
-          const defs = program.bindings(agent, toolStep)
-          const schemas = defs.filter(d => !d.name.startsWith('mcp__')).map(d => ({
-            name: d.name, description: d.description, parameters: d.parameters, output: d.output.schema,
-          }))
-          parts.push(ptc.renderToolsSdk(schemas, agent.ctx.get('ptcRuntime')?.programFormat))
-          const names = defs.filter(d => d.name.startsWith('mcp__')).map(d => d.name).sort()
-          if (names.length) parts.push(['<available-codemode-mcp-tools>', ...names, '</available-codemode-mcp-tools>', 'Use tools.mcp_catalog({name}) inside run_code to inspect a binding.'].join('\n'))
-        }
-        return parts.join('\n\n')
-      },
+    const order = prompt.getContextOrder('WORKING_DIRECTORY')
+    const active = () => slot.current === view && supported(inherited())
+    const register = (name: string, offset: number, render: (step: ToolStep) => string) =>
+      prompt.context(stepContext<ToolStep>(name, order + offset, agent, active,
+        ({ toolStep }) => toolStep as ToolStep | undefined,
+        step => step.agent === agent ? render(step) : ''))
+    const removeSearch = register('available-deferred-tools', 1, step => {
+      if (!step.declarations.some(d => d === search || d.origin === search)) return ''
+      return directory('available-deferred-tools', eligible(definitions(), 'deferred'))
     })
+    // PTC pins these bindings per step for both the prompt and execution.
+    // The directory lists every Code Mode binding (MCP and built-in) by name;
+    // mcp_catalog is an always-available helper inside the program, not a binding
+    // to advertise as callable, and schemas stay out of the prompt.
+    const admitted = (step: ToolStep) => program.declaredBy(step) ? program.bindings(agent, step) : []
+    const removeCodemode = register('available-codemode-tools', 2, step => codemodeDirectory(admitted(step)))
     slot.current = view
     return {
       defaultExposure,
       detach() {
         if (slot.current === view) delete slot.current
-        remove()
+        removeCodemode(); removeSearch()
         void lifetime.dispose().catch(error => console.warn('[dsh-mcp-skill-manager] PTC cleanup failed:', error))
       },
       update(next) {

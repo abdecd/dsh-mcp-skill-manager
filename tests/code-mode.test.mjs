@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { Context as CordisContext } from '@deepseek-ai/cordis'
+import { SystemPrompt, renderPrompt, renderContextSections, renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt'
 import { apply } from '../index.mjs'
 import { loadModeRuntime } from '../src/code-mode.ts'
 import { readSettings, updateSetting } from '../src/tool-settings.ts'
@@ -11,12 +13,12 @@ function definition(name, description = name) {
   return { name, description, parameters: { type: 'object' }, output: { schema: {} }, execute: async () => name }
 }
 
-async function harness() {
+async function harness(t, { language = 'typescript', programFormat = 'module' } = {}) {
   class NativeToolExecutor {
     describe(defs) { return { schemas: defs } }
   }
   class PtcExecutor {
-    describe() { return { schemas: [definition('run_code')] } }
+    describe() { return { schemas: [definition('run_code', 'Host runtime instructions.')] } }
     requirePtcTransport() {
       return { ...definition('run_code'), execute: async (_, exec) => exec.toolSet.view(exec.agent) }
     }
@@ -34,7 +36,11 @@ async function harness() {
   }
   const modules = {
     '@deepseek-ai/dsh-tool-executor-native': { NativeToolExecutor },
-    '@deepseek-ai/dsh-tool-executor-ptc': { PtcExecutor, renderToolsSdk: defs => defs.map(d => d.name).join(' ') },
+    '@deepseek-ai/dsh-tool-executor-ptc': {
+      PtcExecutor,
+      renderToolsSdk: () => { throw new Error('renderToolsSdk must not be called') },
+      renderToolsSdkPy: () => { throw new Error('renderToolsSdkPy must not be called') },
+    },
     '@deepseek-ai/dsh-tools/pipeline': {
       ToolExecutionPipeline,
       executeToolBatch: async (input, pipeline) => {
@@ -45,25 +51,52 @@ async function harness() {
     },
     '@deepseek-ai/dsh-scope': { scopeParentOf: () => original },
   }
-  const contexts = new Map()
-  const services = { tools: registry, loader: { import: name => modules[name] },
-    systemPrompt: {
-      getSectionOrder: () => 0, getContextOrder: () => 0,
-      context(entry) { contexts.set(entry.name, entry); return () => contexts.delete(entry.name) },
-    }, ptcRuntime: { language: 'typescript' } }
+  const host = new CordisContext()
+  t.after(() => host.fiber.dispose())
+  for (const key of ['sessionProjections', 'ptcRuntime', 'loader']) host.provide(key)
+  host.set('sessionProjections', {
+    register: async () => ({ stateOf: () => ({ sections: [], complete: false, needsRebuild: false }) }),
+  })
+  host.set('ptcRuntime', { language, programFormat })
+  host.set('loader', { import: name => modules[name] })
+  const systemPrompt = new SystemPrompt(host, {
+    includeHarnessIdentity: false,
+    includeRuntimeContext: true,
+    personaPrefix: { get: () => '' },
+    personaSuffix: { get: () => '' },
+  })
+  // Match chat/minimal presets: a complete persona drops every section and
+  // suppresses optional runtime context, leaving required plugin contexts.
+  systemPrompt.section({
+    name: 'persona:complete', order: 0, complete: true, interpolate: false, text: 'COMPLETE PERSONA',
+  })
+  systemPrompt.suppressRuntimeContext()
+
+  const services = {
+    tools: registry,
+    loader: { import: name => modules[name] },
+    systemPrompt,
+    ptcRuntime: { language, programFormat },
+  }
   const ctx = { get: name => services[name] }
   const agent = { ctx }
   const attach = await loadModeRuntime(ctx)
   const policy = { settings: new Map(), servers: new Map([['mcp__demo__', 'deferred']]) }
   const controls = attach(agent, policy)
   const toolSet = { view: scope => scope === agent ? defs : new Map() }
-  const names = () => registry.current.describe([...defs.values()]).schemas.map(d => d.name)
+  const schemas = () => registry.current.describe([...defs.values()]).schemas
+  const names = () => schemas().map(d => d.name)
   const call = (name, args = {}, set = toolSet) => registry.current.execute({ name, args, agent, toolSet: set })
-  return { controls, defs, policy, names, call, agent, toolSet, contexts, services }
+  const assemble = async (signal, set = toolSet) => {
+    const assembly = await systemPrompt.assemble({ scope: agent, agent, signal, toolSet: set })
+    const refreshed = systemPrompt.refreshContext(assembly, { scope: agent, agent, signal })
+    return { assembly, refreshed }
+  }
+  return { controls, defs, policy, names, schemas, call, agent, toolSet, services, systemPrompt, assemble }
 }
 
-test('manager enables the required entry on mode selection and on re-enabling a tool', async () => {
-  const { agent, services, controls, names } = await harness()
+test('manager enables the required entry on mode selection and on re-enabling a tool', async t => {
+  const { agent, services, controls, names } = await harness(t)
   controls.detach()
   const root = await mkdtemp(join(tmpdir(), 'manager-auto-entry-'))
   try {
@@ -115,56 +148,137 @@ test('manager enables the required entry on mode selection and on re-enabling a 
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
-test('deferred directory lists only admitted names and survives request context refresh', async () => {
-  const { agent, call, contexts, controls, defs, names, policy, toolSet } = await harness()
+test('deferred directory lists only admitted names and survives request context refresh', async t => {
+  const { agent, call, controls, defs, names, policy, toolSet, assemble } = await harness(t)
   const image = definition('read_image')
   defs.set(image.name, image)
   policy.settings.set(image.name, { exposure: 'deferred' })
   controls.update(policy)
-  const entry = contexts.get('available-deferred-tools')
-  const signal = new AbortController().signal
-  const scope = { scope: agent, signal }
-  const directory = '<available-deferred-tools>\nmcp__demo__one\nread_image\n</available-deferred-tools>'
-  assert.equal(entry.required, true)
-  assert.equal(entry.text({ ...scope, toolSet }), directory)
-  assert.equal(entry.text(scope), directory)
   assert.ok(!names().includes(image.name))
+
+  const signal = new AbortController().signal
+  const first = await assemble(signal, toolSet)
+  // Complete prompt override drops all sections, but the required runtime context survives.
+  assert.equal(renderPrompt(first.assembly), 'COMPLETE PERSONA')
+  const snapshot = renderContextSnapshot(first.assembly)
+  assert.match(snapshot, /<available-deferred-tools>\nmcp__demo__one\nread_image\n<\/available-deferred-tools>/)
+  assert.equal((snapshot.match(/<available-deferred-tools>/g) ?? []).length, 1)
+  assert.equal(renderContextSnapshot(first.refreshed), snapshot)
+
   assert.equal((await call('tool_search', { name: image.name })).tools[0].name, image.name)
   assert.ok(names().includes(image.name))
+
+  // An empty admitted step replaces the snapshot cached for the same turn signal.
   const emptyStep = { view: () => new Map() }
-  assert.equal(entry.text({ ...scope, toolSet: emptyStep }), '')
-  assert.equal(entry.text(scope), '')
+  const empty = await assemble(signal, emptyStep)
+  assert.equal(renderContextSnapshot(empty.assembly), '')
+  assert.equal(renderContextSnapshot(empty.refreshed), '')
+
   policy.settings.set('tool_search', { disabled: true })
   controls.update(policy)
-  assert.equal(entry.text({ ...scope, toolSet }), '')
+  const off = await assemble(new AbortController().signal, toolSet)
+  assert.doesNotMatch(renderContextSnapshot(off.assembly), /available-deferred-tools/)
+
   controls.detach()
-  assert.equal(contexts.size, 0)
+  const detached = await assemble(new AbortController().signal, toolSet)
+  assert.equal(renderContextSnapshot(detached.assembly), '')
 })
 
-test('Code Mode context carries only admitted SDK bindings and MCP names across request refresh', async () => {
-  const { agent, contexts, controls, defs, policy, toolSet } = await harness()
-  const sdk = contexts.get('code-mode-sdk')
-  const scope = { scope: agent, signal: new AbortController().signal }
-  assert.equal(sdk.required, true)
-  assert.equal(sdk.text({ ...scope, toolSet }), '')
+test('Code Mode context lists admitted built-in and MCP names without SDK/schema across request refresh', async t => {
+  const { controls, defs, names, policy, schemas, toolSet, assemble } = await harness(t)
+  const signal = new AbortController().signal
+  const initial = await assemble(signal, toolSet)
+  assert.equal(renderPrompt(initial.assembly), 'COMPLETE PERSONA')
+  assert.doesNotMatch(renderContextSnapshot(initial.assembly), /available-codemode-tools|code-mode-sdk|mcp_catalog|interface ToolArgsMap/)
+  assert.ok(!names().includes('run_code'))
+
+  // Pure built-in Code Mode: directory lists only the built-in binding name.
+  policy.settings.set('read', { exposure: 'codemode' })
+  policy.servers.set('mcp__demo__', 'direct')
+  controls.update(policy)
+  const builtin = await assemble(signal, toolSet)
+  const builtinSnapshot = renderContextSnapshot(builtin.assembly)
+  assert.match(builtinSnapshot, /<available-codemode-tools>\nread\n<\/available-codemode-tools>/)
+  assert.doesNotMatch(builtinSnapshot, /mcp_catalog|mcp__demo__one|code-mode-sdk|interface ToolArgsMap|ToolOutputMap/)
+  assert.deepEqual(renderContextSections(builtin.assembly).map(section => section.name), ['available-codemode-tools'])
+  assert.equal(renderContextSnapshot(builtin.refreshed), builtinSnapshot)
+
+  // Mixed: built-ins and MCP bindings share the directory, sorted by name.
+  // Reuse the same turn signal to prove the cached snapshot is replaced.
+  policy.servers.set('mcp__demo__', 'codemode')
+  controls.update(policy)
+  const first = await assemble(signal, toolSet)
+  const snapshot = renderContextSnapshot(first.assembly)
+  assert.match(snapshot, /<available-codemode-tools>\nmcp__demo__one\nread\n<\/available-codemode-tools>/)
+  assert.equal((snapshot.match(/mcp__demo__one/g) ?? []).length, 1)
+  assert.equal((snapshot.match(/\bread\b/g) ?? []).length, 1)
+  assert.doesNotMatch(snapshot, /mcp_catalog|available-deferred-tools|available-codemode-mcp-tools|code-mode-sdk|interface ToolArgsMap/)
+  assert.deepEqual(renderContextSections(first.assembly).map(section => section.name), ['available-codemode-tools'])
+  assert.equal(renderContextSnapshot(first.refreshed), snapshot)
+
+  // run_code explains tools-only calls, mcp_catalog inspect/search, bracket
+  // calls and inspect while preserving the host's own runtime instructions.
+  const runCode = schemas().find(schema => schema.name === 'run_code')
+  assert.match(runCode.description, /^Host runtime instructions\./)
+  assert.match(runCode.description, /only through the `tools` namespace/)
+  assert.match(runCode.description, /tools\["mcp_catalog"\]\(\{name:"tool-name"\}\)/)
+  assert.match(runCode.description, /\{query:"keyword"\}/)
+  assert.match(runCode.description, /tools\["tool-name"\]/)
+  assert.match(runCode.description, /inspect/)
+  assert.doesNotMatch(runCode.description, /interface ToolArgsMap|ToolOutputMap|code-mode-sdk/)
+
+  // A narrower admitted set drops MCP bindings from the directory entirely.
+  const limited = await assemble(new AbortController().signal, { view: () => new Map([['read', defs.get('read')]]) })
+  const limitedSnapshot = renderContextSnapshot(limited.assembly)
+  assert.match(limitedSnapshot, /<available-codemode-tools>\nread\n<\/available-codemode-tools>/)
+  assert.doesNotMatch(limitedSnapshot, /mcp__demo__one|mcp_catalog|code-mode-sdk/)
+  assert.equal(renderContextSnapshot(limited.refreshed), limitedSnapshot)
+
+  // Empty directory: run_code is explicitly enabled with no Code Mode
+  // bindings, so no directory tags are emitted and same-signal refresh clears.
+  policy.settings.set('read', { exposure: 'direct' })
+  policy.servers.set('mcp__demo__', 'direct')
+  policy.settings.set('run_code', { disabled: false })
+  controls.update(policy)
+  assert.ok(names().includes('run_code'))
+  const empty = await assemble(signal, toolSet)
+  assert.equal(renderContextSnapshot(empty.assembly), '')
+  assert.equal(renderContextSnapshot(empty.refreshed), '')
+
+  // Disabling run_code removes the context altogether.
+  policy.settings.set('run_code', { disabled: true })
+  controls.update(policy)
+  const off = await assemble(new AbortController().signal, toolSet)
+  const offSnapshot = renderContextSnapshot(off.assembly)
+  assert.doesNotMatch(offSnapshot, /code-mode-sdk|available-codemode-tools|mcp_catalog/)
+  assert.equal(renderContextSnapshot(off.refreshed), offSnapshot)
+
+  controls.detach()
+  const detached = await assemble(new AbortController().signal, toolSet)
+  assert.equal(renderContextSnapshot(detached.assembly), '')
+})
+
+test('legacy Python runtime keeps host instructions and the unified directory without SDK rendering', async t => {
+  const { controls, policy, schemas, toolSet, assemble } = await harness(t, { language: 'python' })
   policy.settings.set('read', { exposure: 'codemode' })
   policy.servers.set('mcp__demo__', 'codemode')
   controls.update(policy)
-  const text = sdk.text({ ...scope, toolSet })
-  assert.match(text, /\bread\b/)
-  assert.match(text, /\bmcp_catalog\b/)
-  assert.match(text, /<available-codemode-mcp-tools>\nmcp__demo__one\n<\/available-codemode-mcp-tools>/)
-  assert.equal(sdk.text(scope), text)
-  assert.equal(sdk.text({ ...scope, signal: new AbortController().signal }), '')
-  assert.doesNotMatch(sdk.text({ ...scope, toolSet: { view: () => new Map([['read', defs.get('read')]]) } }), /mcp__demo__one/)
-  policy.settings.set('run_code', { disabled: true })
-  controls.update(policy)
-  assert.equal(sdk.text({ ...scope, toolSet }), '')
-  assert.equal(sdk.text(scope), '')
+  const signal = new AbortController().signal
+  const assembled = await assemble(signal, toolSet)
+  const snapshot = renderContextSnapshot(assembled.assembly)
+  assert.match(snapshot, /<available-codemode-tools>\nmcp__demo__one\nread\n<\/available-codemode-tools>/)
+  assert.doesNotMatch(snapshot, /code-mode-sdk|mcp_catalog|interface ToolArgsMap/)
+  assert.equal(renderContextSnapshot(assembled.refreshed), snapshot)
+  const runCode = schemas().find(schema => schema.name === 'run_code')
+  assert.match(runCode.description, /^Host runtime instructions\./)
+  assert.match(runCode.description, /tools\["mcp_catalog"\]/)
+  assert.match(runCode.description, /\{"query":"keyword"\}/)
+  assert.match(runCode.description, /inspect/)
+  assert.doesNotMatch(runCode.description, /interface ToolArgsMap|ToolOutputMap/)
 })
 
-test('direct, deferred and Code Mode change both declarations and dispatch', async () => {
-  const { controls, policy, defs, names, call, agent, toolSet } = await harness()
+test('direct, deferred and Code Mode change both declarations and dispatch', async t => {
+  const { controls, policy, defs, names, schemas, call, agent, toolSet } = await harness(t)
   assert.deepEqual(names(), ['read', 'tool_search'])
   await assert.rejects(call('mcp__demo__one'), /Unknown/)
   assert.equal((await call('tool_search', { query: 'demo entry' })).tools[0].name, 'mcp__demo__one')
@@ -174,6 +288,12 @@ test('direct, deferred and Code Mode change both declarations and dispatch', asy
   policy.servers.set('mcp__demo__', 'codemode')
   controls.update(policy)
   assert.deepEqual(names(), ['read', 'run_code'])
+  const runCode = schemas().find(schema => schema.name === 'run_code')
+  assert.match(runCode.description, /^Host runtime instructions\./)
+  assert.match(runCode.description, /tools\["mcp_catalog"\]\(\{name:"tool-name"\}\)/)
+  assert.match(runCode.description, /\{query:"keyword"\}/)
+  assert.match(runCode.description, /tools\["tool-name"\]/)
+  assert.match(runCode.description, /inspect/)
   await assert.rejects(call('mcp__demo__one'), /Unknown/)
   const bindings = await call('run_code')
   assert.deepEqual([...bindings.keys()], ['mcp__demo__one', 'mcp_catalog'])
@@ -193,8 +313,39 @@ test('direct, deferred and Code Mode change both declarations and dispatch', asy
   assert.deepEqual(names(), ['read'])
 })
 
-test('tool_search treats a blank exact name like an omitted name', async () => {
-  const { call } = await harness()
+test('Code Mode mcp_catalog queries built-in and MCP bindings and excludes itself', async t => {
+  const { controls, policy, defs, names, call, agent, toolSet } = await harness(t)
+  // Pure built-in Code Mode.
+  policy.settings.set('read', { exposure: 'codemode' })
+  controls.update(policy)
+  assert.ok(names().includes('run_code'))
+  let bindings = await call('run_code')
+  assert.deepEqual([...bindings.keys()], ['read', 'mcp_catalog'])
+  let catalog = bindings.get('mcp_catalog')
+  const detail = await catalog.execute({ name: 'read' }, { agent, toolSet })
+  assert.equal(detail.tools[0].name, 'read')
+  assert.deepEqual(detail.tools[0].inputSchema, { type: 'object' })
+  assert.deepEqual(detail.tools[0].outputSchema, {})
+  assert.deepEqual((await catalog.execute({ query: 'read' }, { agent, toolSet })).tools.map(tool => tool.name), ['read'])
+  await assert.rejects(catalog.execute({ name: 'mcp_catalog' }, { agent, toolSet }), /Unknown tool in this step/)
+
+  // Mixed: built-in and MCP bindings share one queryable catalog, but the
+  // directory helper itself is not a listed binding.
+  policy.servers.set('mcp__demo__', 'codemode')
+  controls.update(policy)
+  bindings = await call('run_code')
+  assert.deepEqual([...bindings.keys()], ['read', 'mcp__demo__one', 'mcp_catalog'])
+  catalog = bindings.get('mcp_catalog')
+  assert.deepEqual((await catalog.execute({ query: '' }, { agent, toolSet })).tools.map(tool => tool.name), ['mcp__demo__one', 'read'])
+  assert.deepEqual((await catalog.execute({ query: 'read' }, { agent, toolSet })).tools.map(tool => tool.name), ['mcp__demo__one', 'read'])
+  assert.deepEqual((await catalog.execute({ name: 'read' }, { agent, toolSet })).tools.map(tool => tool.name), ['read'])
+  // Catalog honors fresh step admission: a limited set hides the MCP binding.
+  const limited = { view: () => new Map([['read', defs.get('read')]]) }
+  await assert.rejects(catalog.execute({ name: 'mcp__demo__one' }, { agent, toolSet: limited }), /Unknown tool in this step/)
+})
+
+test('tool_search treats a blank exact name like an omitted name', async t => {
+  const { call } = await harness(t)
   const query = 'view local image file path display image open image vision'
   assert.deepEqual(await call('tool_search', { query, name: '', offset: 0 }), { tools: [], nextOffset: null })
   const matches = await call('tool_search', { query: 'entry', name: '  ' })
@@ -202,8 +353,8 @@ test('tool_search treats a blank exact name like an omitted name', async () => {
   await assert.rejects(call('tool_search', { query: 'entry', name: 'missing' }), /Unknown tool in this step/)
 })
 
-test('Code Mode catalog paginates, validates offsets and respects fresh step admission', async () => {
-  const { controls, policy, defs, call, agent, toolSet } = await harness()
+test('Code Mode catalog paginates, validates offsets and respects fresh step admission', async t => {
+  const { controls, policy, defs, call, agent, toolSet } = await harness(t)
   policy.servers.set('mcp__demo__', 'codemode')
   controls.update(policy)
   for (let i = 0; i < 17; i++) {

@@ -10,7 +10,7 @@ DeepSeek Harness (DSH) Web 插件：在输入框右侧（模型选择器左侧�
 - ⚡ **即时生效的开关控制**：
   - **Skills 开关**：开启时位于 `skills` 目录，关闭时即时移入同级 `skills-disable` 目录，避开 DSH 检索规则，无需重启即刻启停。
   - **MCP 开关**：
-    - **项目级 MCP**：自动探测当前项目中的 `.agents/mcp.json`、`.dsh/mcp.json` 或根目录 `mcp.json`。仅在所属项目的会话作用域挂载；普通模式的工具列表和 PTC 的 SDK 都不会看到其他项目的 MCP。关闭时写入 `disabled: true` 并卸载本项目会话的连接。
+    - **项目级 MCP**：自动探测当前项目中的 `.agents/mcp.json`、`.dsh/mcp.json` 或根目录 `mcp.json`。仅在所属项目的会话作用域挂载；普通模式的工具列表和 PTC 的 Code Mode 绑定目录都不会看到其他项目的 MCP。关闭时写入 `disabled: true` 并卸载本项目会话的连接。
     - **全局与 Profile 级 MCP**：支持用户级通用配置 `~/.agents/mcp.json` 与 DSH 补丁 `~/.dsh/cordis.patch.yml`，修改时即时落盘与切换 `disabled: true` 属性。
 - 📂 **点击直接打开对应文件夹**：
   - 点击列表中的任意 Skill，直接唤起系统默认文件管理器（macOS Finder / Windows 资源管理器 / Linux 文件管理器）打开该技能目录或所在文件夹。
@@ -32,7 +32,7 @@ Skills 行保留启停开关，点击名称可以打开目录。MCP 服务与内
 | --- | --- |
 | ⚡ 直接调用 | 从下一次模型请求开始，直接看到并调用工具。 |
 | ◷ 按需加载 | 上下文中的 `<available-deferred-tools>` 列出当前步骤可加载的工具名。模型可调用 `tool_search` 按名称加载或按关键词搜索，命中的工具从下一步起可直接调用。 |
-| `</>` Code Mode | 运行时上下文提供当前步骤的内置工具 SDK、MCP 工具名和目录入口 `mcp_catalog`。模型可在 `run_code` 中按名称查看 MCP 参数并调用工具。 |
+| `</>` Code Mode | 运行时上下文只注入当前步骤的 `<available-codemode-tools>` 名字目录，列出全部可用的 Code Mode 绑定名（含内置工具和 MCP，不含辅助函数 `mcp_catalog`），不再向提示词注入 SDK/schema 声明。模型在 `run_code` 中仅通过 `tools` 调用绑定：可用 `mcp_catalog` 按名称查看输入输出，或按关键词搜索（内置与 MCP 绑定都可查）。 |
 
 普通预设默认直接调用，PTC 预设默认通过脚本调用。在两种会话里都可以混合使用三种模式。`skill`、`tool_search` 和 `run_code` 本身是直接入口；图片和视频读取工具支持直接调用或按需加载。为已启用的内置工具或 MCP 服务选择按需加载或 Code Mode 时，会自动开启对应的 `tool_search` 或 `run_code`。关闭工具后会保留所选模式，再次启用时也会开启所需入口。在普通模式下显式开启 `run_code`，也可以使用脚本做纯计算。
 
@@ -48,11 +48,12 @@ MCP 模式保存在服务原配置的 `exposure` 字段中，取值为 `direct`�
 }
 ```
 
-在 `run_code` 里可按名称或描述搜索，也可以传入完整工具名查看输入和输出结构。目录每页最多 16 项，使用 `nextOffset` 翻页。
+在 `run_code` 里可按名称或描述搜索，也可以传入完整工具名查看输入和输出结构。`mcp_catalog` 同时检索内置工具和 MCP 的 Code Mode 绑定；目录每页最多 16 项，使用 `nextOffset` 翻页。`run_code` 的工具描述会说明：只能通过 `tools` 调用绑定、动态名称（如带连字符的 MCP 工具）使用方括号、用 `inspect` 查看选中的结果。
 
 ```ts
-const { tools: matches } = await tools.mcp_catalog({ query: "weather" })
-if (matches.length) inspect(await tools.mcp_catalog({ name: matches[0].name }))
+const { tools: matches } = await tools["mcp_catalog"]({ query: "weather" })
+if (matches.length) inspect(await tools["mcp_catalog"]({ name: matches[0].name }))
+inspect(await tools["demo-tool"]({ key: "value" }))
 ```
 
 在插件的 Web Profile 配置中设置 `codeMode: false` 会停用扩展的模式管理，交回 DSH 预设处理工具调用。
@@ -160,7 +161,7 @@ dsh web
 
 ## 🔍 兼容性与静态验证说明
 
-- **项目 MCP 运行时验证**：DeepSeek Harness `0.2.2-rc.5`，使用原生 Agent 作用域挂载；已验证普通模式工具声明与 PTC SDK 隔离。
+- **项目 MCP 运行时验证**：DeepSeek Harness `0.2.2-rc.5`，使用原生 Agent 作用域挂载；已验证普通模式工具声明与 PTC Code Mode 绑定目录隔离。
 - **开发验证**：`pnpm run build`、`pnpm run typecheck`、`pnpm test`。
 
 ---

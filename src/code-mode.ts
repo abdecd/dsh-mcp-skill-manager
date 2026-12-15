@@ -1,3 +1,4 @@
+import { appendUsage, codemodeDirectory, codeUsageFor, directory, searchUsage, stepContext } from './tool-context.ts'
 import { loadRegistryModes } from './registry-modes.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { exposures, type BuiltinItem, type Exposure } from './shared.ts'
@@ -190,7 +191,7 @@ export async function loadModeRuntime(ctx: Context) {
       const visible = view(exec.agent, exec.toolSet)
       return discover(args, eligible([...visible.values()].filter(d => d !== catalog), 'codemode'), false)
     })
-    const search = discoveryTool(searchName, 'Load a tool from <available-deferred-tools> by passing its exact name in the name field, or search by query. Matches become directly callable on the next step.', async (args, exec) => {
+    const search = discoveryTool(searchName, searchUsage, async (args, exec) => {
       const visible = view(exec.agent, exec.toolSet)
       const result = discover(args, eligible([...visible.values()], 'deferred'), true)
       const justFound = exec.toolSet ? newlyDiscovered.get(exec.toolSet) ?? new Set<string>() : undefined
@@ -240,22 +241,18 @@ export async function loadModeRuntime(ctx: Context) {
       },
     })
     const project = (tool: Definition) => ({ name: tool.name, description: tool.description, parameters: tool.parameters })
-    const sdkText = (defs: Definition[]) => {
-      if (!scriptAvailable(defs)) return ''
-      const bindings = eligible(defs, 'codemode')
-      const listed = [...bindings.filter(d => !d.name.startsWith('mcp__')), catalog]
-      const schemas = listed.map(d => ({ ...project(d), output: d.output.schema }))
-      const runtime = agent.ctx.get('ptcRuntime')
-      const text = runtime?.language === 'python' ? ptcModule.renderToolsSdkPy(schemas) : ptcModule.renderToolsSdk(schemas, runtime?.programFormat)
-      const names = bindings.map(d => d.name).filter(name => name.startsWith('mcp__')).sort()
-      const directory = names.length ? ['<available-codemode-mcp-tools>', ...names, '</available-codemode-mcp-tools>'].join('\n') : ''
-      return [text, directory, 'Inside run_code use mcp_catalog to inspect a binding by name, then call it through tools.'].filter(Boolean).join('\n\n')
-    }
     const executor: Executor = {
       describe(defs) {
         const schemas = defs.filter(d => direct(d)).map(project)
         if (enabled(searchName) && eligible(defs, 'deferred').length) schemas.push(project(search))
-        if (scriptAvailable(defs)) schemas.push(...scriptProvider().describe([]).schemas)
+        if (scriptAvailable(defs)) {
+          // Keep the legacy executor's own runtime instructions and append only
+          // language-appropriate Code Mode usage guidance.
+          const usage = codeUsageFor(agent.ctx.get('ptcRuntime')?.language)
+          for (const schema of scriptProvider().describe([]).schemas) {
+            schemas.push({ ...schema, description: appendUsage(schema.description, usage) })
+          }
+        }
         return { schemas, knownNames: [...defs.map(d => d.name), searchName, scriptName] }
       },
       execute: input => pipelineModule.executeToolBatch(input, pipeline, () => 10),
@@ -269,28 +266,19 @@ export async function loadModeRuntime(ctx: Context) {
     })
     const prompt = agent.ctx.get('systemPrompt') as unknown as LegacyPrompt
     function registerToolContext(name: string, order: number, render: (defs: Definition[]) => string) {
-      // DSH refreshes the context with the same signal but without the admitted tool set.
-      const snapshots = new WeakMap<AbortSignal, string>()
-      return prompt.context({
-        name, order, required: true, interpolate: false,
-        text: ({ scope, toolSet, signal }: { scope?: Agent; toolSet?: StepSet; signal?: AbortSignal }) => {
-          if (scope !== agent || !supported()) return ''
-          if (!toolSet) return signal ? snapshots.get(signal) ?? '' : ''
-          const text = render([...toolSet.view(agent).values()])
-          if (signal) snapshots.set(signal, text)
-          return text
-        },
-      })
+      return prompt.context(stepContext<StepSet>(name, order, agent, supported,
+        ({ toolSet }) => toolSet as StepSet | undefined,
+        set => render([...set.view(agent).values()])))
     }
     const order = prompt.getContextOrder('WORKING_DIRECTORY')
-    const removeDirectory = registerToolContext('available-deferred-tools', order + 1, defs => {
-      if (!enabled(searchName)) return ''
-      const names = eligible(defs, 'deferred').map(d => d.name).sort()
-      return names.length ? ['<available-deferred-tools>', ...names, '</available-deferred-tools>'].join('\n') : ''
-    })
-    const removeSdk = registerToolContext('code-mode-sdk', order + 2, sdkText)
+    const removeDirectory = registerToolContext('available-deferred-tools', order + 1, defs =>
+      enabled(searchName) ? directory('available-deferred-tools', eligible(defs, 'deferred')) : '')
+    // Code Mode exposes only the admitted binding names; built-in and MCP
+    // bindings share one directory, and mcp_catalog stays an internal helper.
+    const removeCodemode = registerToolContext('available-codemode-tools', order + 2, defs =>
+      scriptAvailable(defs) ? codemodeDirectory(eligible(defs, 'codemode')) : '')
     return {
-      detach() { removeSdk(); removeDirectory(); detach() },
+      detach() { removeCodemode(); removeDirectory(); detach() },
       defaultExposure,
       update(next) {
         policy = next
